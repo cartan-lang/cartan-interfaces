@@ -1790,6 +1790,278 @@ pub enum ExpressionError<D> {
     Refused(D),
 }
 
+// ---------------------------------------------------------------------------
+// Step chunks
+// ---------------------------------------------------------------------------
+
+/// A request for a step chunk: up to `attempts` consecutive attempts of one
+/// update, run as one supplied unit, with no runtime decision between them.
+///
+/// An attempt of an update with a [`StepDecision`] evaluates the decision
+/// and, where it selects the commit arm, computes every written State's next
+/// value. An attempt of an unconditional update always commits. Every value
+/// of an attempt is computed from one State bundle: the entry State for the
+/// first attempt, and the State the previous committed attempt left for the
+/// others. A committed attempt advances the version by one.
+///
+/// The chunk stops at the first of three events:
+/// - `until` is true. The predicate is evaluated against the entry State
+///   before any attempt, and against the new State after each committed
+///   attempt, including the last one the budget allows. It is never
+///   evaluated after a recovery.
+/// - An attempt's decision selects a recovery arm. The chunk stops before
+///   any of that attempt's proposed writes take effect. Only this first
+///   recovery is reported, by its arm.
+/// - `attempts` attempts have committed with no other stop.
+///
+/// The State the chunk publishes is the entry State when no attempt
+/// committed, and otherwise the State after the last committed attempt, at
+/// the entry version plus the committed count. A reported recovery's
+/// commands run against that State.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkRequest {
+    pub update: UpdateId,
+    /// A registered scalar Bool expression, evaluated as stated above.
+    pub until: Option<Expression>,
+    /// The most attempts the chunk may run: at least one and at most
+    /// `i32::MAX`, the largest count a completion record holds.
+    pub attempts: u32,
+}
+
+/// A supplied step chunk's description: an ordinary unit whose stages,
+/// run once in order, perform the requested attempts, and the storage
+/// holding the chunk's results.
+///
+/// The unit has no ordinary results. Its `outputs` and `selected` are empty,
+/// and it meets no [`Demand`]. Repetition, guards, internal phases and
+/// their order are the supplier's, inside the stages. The runtime submits
+/// the stage list once, as for any unit, and reads nothing between stages.
+/// Each attempt's derived values are computed inside the chunk, at the
+/// version of the State bundle that attempt reads. So the inputs are States
+/// and Params only, bound for the entry version, and no derived value is
+/// bound once for every attempt.
+///
+/// What the description establishes is checked by [`Chunk::check`]. What it
+/// cannot establish is an obligation of the supplied code:
+/// - Every potentially selected bank and the completion record are written
+///   in full. The completion record is written last, after every bank write
+///   whose result it reports.
+/// - Each attempt reads one State bundle. Next values are all computed
+///   before any of them replaces the State they were computed from, so two
+///   States that exchange values each receive the other's prior value.
+/// - The predicate is evaluated at the times [`ChunkRequest`] states and
+///   against the State it states, never reusing a result computed from an
+///   earlier State.
+/// - The first recovery is latched: no later attempt changes the State or
+///   the completion record's terminal code. A decision value outside the
+///   arm roster is never reported as a terminal code that the record
+///   reads as valid.
+/// - Inputs are never written, which [`Unit::check`] also enforces.
+///
+/// The runtime's part, after every submitted stage has retired:
+/// - It reads the completion record and decodes it with
+///   [`CheckedChunk::complete`].
+/// - Only then does it publish every written State at once, each from its
+///   entry input or from the bank [`ChunkBanks::selected`] names, and run a
+///   reported recovery's commands.
+/// - A failed submission, retirement or completion read, or a completion the
+///   decoding refuses, publishes nothing and runs no command. The State
+///   stays at the chunk's entry, and earlier publications are kept.
+///
+/// Gap: Array States. A bank of an Array State would need the governing
+/// shapes an ordinary output port establishes, so Arrays are unsupported
+/// until those checks extend to banks.
+#[derive(Clone, Debug)]
+pub struct Chunk {
+    pub unit: Unit,
+    /// The completion record: one `Storage::Output` element of eight bytes,
+    /// aligned to at least four, holding two little-endian I32 words.
+    ///
+    /// Word 0 is the committed count, `0..=attempts`. Word 1 is the terminal
+    /// code: `-1` when the budget was reached, `-2` when the predicate was
+    /// true, or a roster ordinal of the update's [`StepDecision`] arms,
+    /// naming the recovery arm selected. Any other value is malformed.
+    pub completion: Slot,
+    /// One entry per State the update writes, in [`Update::writes`] order.
+    pub states: Vec<ChunkState>,
+}
+
+/// A State a chunk writes: the input port holding its entry value, and the
+/// banks where the chunk leaves its value.
+///
+/// The input port's node is the State. Its kind, layout and shape are those
+/// of every bank, so a bank result needs no description of its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChunkState {
+    /// An input port of the chunk's unit.
+    pub input: u32,
+    pub banks: ChunkBanks,
+}
+
+/// Where a chunk leaves a written State.
+///
+/// A bank is one slot per plane of the State's input layout, in plane order.
+/// Each slot is `Storage::Output` with the input plane's memory, element
+/// size, alignment and capacity, and holds no other role in the chunk. With
+/// no committed attempt the State is its entry input, whatever the banks
+/// hold. Every written State of one chunk takes the same form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChunkBanks {
+    /// One bank holds the State after the last committed attempt, as when
+    /// the bounded loop runs in one invocation.
+    Final(Vec<Slot>),
+    /// Committed attempts alternate between two banks, the first writing
+    /// bank 0, so after `c` committed attempts the State is in bank
+    /// `(c - 1) % 2`. No final copy is made.
+    Alternating([Vec<Slot>; 2]),
+}
+
+/// A chunk description validated by [`Chunk::check`] against the program,
+/// request and target it answers. The private fields ensure that
+/// construction requires these checks.
+///
+/// Beyond [`Checked`]:
+/// - The request names an update of the program, a bounded positive count
+///   and, where it has one, a scalar Bool predicate.
+/// - The unit has no ordinary results, its inputs are distinct States and
+///   Params, and each written State has its own input port, in write order,
+///   of the program's kind for that State.
+/// - Every bank has its input's plane count and storage requirements.
+/// - The completion record and every bank slot are distinct outputs that
+///   some stage writes, and no other slot is a result.
+/// - The description fits the profile the contract supports so far:
+///   - one owner: Linear memory for Wasm, `Device(0)` for Metal
+///   - scalar Bool, Int and Real States and Params, laid out as I32 or F32
+///   - no shape value, stencil, extent or window
+///
+/// It does not establish that code performs what [`Chunk`] obliges it to.
+#[derive(Clone, Debug)]
+pub struct CheckedChunk {
+    request: ChunkRequest,
+    target: Target,
+    unit: Checked,
+    completion: Slot,
+    states: Vec<ChunkState>,
+    /// Per roster ordinal of the update's decision, whether the arm
+    /// recovers. Empty for an unconditional update.
+    recovers: Vec<bool>,
+}
+
+/// A checked chunk and the target code it describes.
+pub struct EmittedChunk {
+    pub chunk: CheckedChunk,
+    pub code: Code,
+}
+
+/// How a retired chunk stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkStop {
+    /// Every allowed attempt committed and the predicate, if any, stayed
+    /// false.
+    Budget,
+    /// The predicate was true, on entry or after the last committed attempt.
+    Until,
+    /// The attempt after the last committed one selected this recovery arm,
+    /// by its roster ordinal among the update's [`StepDecision`] arms.
+    Recovery { arm: u32 },
+}
+
+/// A retired chunk's result, decoded from a well-formed completion record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completed {
+    /// Committed attempts.
+    pub completed: u32,
+    /// The version of the State the chunk publishes.
+    pub version: Version,
+    pub stop: ChunkStop,
+}
+
+/// A structural defect in a chunk description or its request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkDefect {
+    /// The request names no update of the program.
+    Update,
+    /// The request allows no attempt, or more than a completion record
+    /// counts.
+    Attempts,
+    /// The predicate is not a scalar Bool.
+    Until,
+    /// The unit has ordinary outputs or selections.
+    Results,
+    /// An input is a derived value, which is computed inside the chunk.
+    DerivedInput { input: u32 },
+    /// Two inputs bind the same node.
+    InputRepeated { input: u32 },
+    /// The written States do not correspond, in write order, to input ports
+    /// of the update's written States.
+    StateInput { state: u32 },
+    /// A written State's input kind is not the program's kind for it.
+    StateKind { state: u32 },
+    /// Written States take different bank forms.
+    BankForm,
+    /// A bank does not have one slot per plane of its State's layout.
+    BankPlanes { state: u32 },
+    /// A bank slot is not an output with its input plane's storage
+    /// requirements.
+    BankSlot { state: u32, slot: Slot },
+    /// The completion slot is not an eight-byte output element aligned to
+    /// at least four.
+    Completion,
+    /// A slot has more than one role in the chunk, or a bank slot is an
+    /// input's.
+    SharedSlot(Slot),
+    /// A result slot, output or alias, that is neither the completion
+    /// record nor a bank slot.
+    HiddenResult(Slot),
+    /// The completion record or a bank slot is written by no stage.
+    Unwritten(Slot),
+}
+
+/// A well-formed chunk description outside the profile the contract
+/// supports so far.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkUnsupported {
+    /// A chunk for this target.
+    Target,
+    /// A slot outside the target's one memory.
+    Memory(Slot),
+    /// An input that is not a scalar Bool, Int or Real laid out as I32 or
+    /// F32, or that has shape fields or assumptions.
+    Input(u32),
+    /// A stage with an extent, a window or shape values.
+    Stage(u32),
+    /// Shape fields or stencils in the unit.
+    Shape,
+}
+
+/// The reason [`Chunk::check`] rejected a description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChunkRefusal {
+    /// The unit fails [`Unit::check`].
+    Unit(Refusal),
+    Defect(ChunkDefect),
+    Unsupported(ChunkUnsupported),
+}
+
+/// A completion record [`CheckedChunk::complete`] refuses. The runtime
+/// publishes nothing from such a chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompletionDefect {
+    /// The committed count is negative or exceeds the request's attempts.
+    Count,
+    /// The terminal code is a negative value with no meaning.
+    Code,
+    /// The budget is reported before every allowed attempt committed.
+    Budget,
+    /// The predicate is reported for a request without one.
+    Until,
+    /// The reported arm is not a recovery arm of the update's decision, the
+    /// update has no decision, or every allowed attempt committed.
+    Recovery,
+    /// The published version does not fit.
+    Version,
+}
+
 /// The compiler interface consumed by the runtime.
 ///
 /// The runtime requires no syntax tree, semantic graph or knowledge of code
@@ -1880,6 +2152,20 @@ pub trait Supplier {
         choice: &FusionChoice,
     ) -> Option<Result<FusionPlan, Self::Diagnostic>> {
         let _ = (demands, choice);
+        None
+    }
+
+    /// Supply a step chunk answering `request` on `target`, its description
+    /// checked by [`Chunk::check`]. `None` means this supplier does not offer
+    /// this chunk, decided before anything runs. The runtime then attempts
+    /// the update one unit at a time as before. A refusal leaves the supplier
+    /// unchanged.
+    fn chunk(
+        &self,
+        request: &ChunkRequest,
+        target: Target,
+    ) -> Option<Result<EmittedChunk, Self::Diagnostic>> {
+        let _ = (request, target);
         None
     }
 

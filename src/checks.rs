@@ -78,6 +78,295 @@ impl Update {
     }
 }
 
+// Step chunks
+
+impl Chunk {
+    /// Check this description as the answer to `request` on `target` for
+    /// `program`, establishing what [`CheckedChunk`] states. The unit is
+    /// checked by [`Unit::check`] first. Within a well-formed description,
+    /// a part outside the supported profile is reported as unsupported.
+    pub fn check(
+        self,
+        program: &Program,
+        request: ChunkRequest,
+        target: Target,
+    ) -> Result<CheckedChunk, ChunkRefusal> {
+        use ChunkDefect as D;
+        let defect = |defect| Err(ChunkRefusal::Defect(defect));
+        let unsupported = |what| Err(ChunkRefusal::Unsupported(what));
+        let Some(update) = program.updates.iter().find(|u| u.id == request.update) else {
+            return defect(D::Update);
+        };
+        if request.attempts == 0 || request.attempts > i32::MAX as u32 {
+            return defect(D::Attempts);
+        }
+        if let Some(until) = &request.until {
+            if !is_fiber(&program.kinds, until.kind, Fiber::Bool) {
+                return defect(D::Until);
+            }
+        }
+        let unit = self.unit.check().map_err(ChunkRefusal::Unit)?;
+        let described = unit.unit();
+        if !described.outputs.is_empty() || !described.selected.is_empty() {
+            return defect(D::Results);
+        }
+        let memory = match target {
+            Target::Wasm => Memory::Linear,
+            Target::Metal => Memory::Device(0),
+            Target::Cuda => return unsupported(ChunkUnsupported::Target),
+        };
+        for (index, storage) in described.storage.iter().enumerate() {
+            if let Storage::Input(need) | Storage::Output(need) | Storage::Scratch(need) = storage {
+                if need.memory != memory {
+                    return unsupported(ChunkUnsupported::Memory(Slot(index as u32)));
+                }
+            }
+        }
+        if !described.shape_fields.is_empty() || !described.stencils.is_empty() {
+            return unsupported(ChunkUnsupported::Shape);
+        }
+        for (index, stage) in described.stages.iter().enumerate() {
+            if stage.extent.is_some()
+                || stage.window.is_some()
+                || !stage.uses.is_empty()
+                || !stage.determines.is_empty()
+            {
+                return unsupported(ChunkUnsupported::Stage(index as u32));
+            }
+        }
+        let mut nodes = BTreeSet::new();
+        for (index, port) in described.inputs.iter().enumerate() {
+            let input = index as u32;
+            if matches!(port.node, Node::Derived(_)) {
+                return defect(D::DerivedInput { input });
+            }
+            if !nodes.insert(port.node) {
+                return defect(D::InputRepeated { input });
+            }
+            if !scalar_port(described, port) {
+                return unsupported(ChunkUnsupported::Input(input));
+            }
+        }
+        if self.states.len() != update.writes.len() {
+            let state = self.states.len().min(update.writes.len()) as u32;
+            return defect(D::StateInput { state });
+        }
+        let mut ports = Vec::new();
+        for (index, (state, written)) in self.states.iter().zip(&update.writes).enumerate() {
+            let state_index = index as u32;
+            let Some(port) = described
+                .inputs
+                .get(state.input as usize)
+                .filter(|port| port.node == Node::State(*written))
+            else {
+                return defect(D::StateInput { state: state_index });
+            };
+            let declared = program
+                .declared
+                .iter()
+                .find(|declared| declared.node == Node::State(*written));
+            if !declared.is_some_and(|d| program.kinds.same(d.kind, &described.kinds, port.kind)) {
+                return defect(D::StateKind { state: state_index });
+            }
+            ports.push(port);
+        }
+        let alternating = |banks: &ChunkBanks| matches!(banks, ChunkBanks::Alternating(_));
+        if let Some(first) = self.states.first() {
+            if self
+                .states
+                .iter()
+                .any(|state| alternating(&state.banks) != alternating(&first.banks))
+            {
+                return defect(D::BankForm);
+            }
+        }
+        let storage = |slot: Slot| described.storage.get(slot.0 as usize);
+        match storage(self.completion) {
+            Some(Storage::Output(need))
+                if need.element_bytes == 8 && need.align >= 4 && need.capacity.0.is_empty() => {}
+            _ => return defect(D::Completion),
+        }
+        // Each result slot in the order its role is stated: the completion
+        // record, then each State's banks.
+        let mut roles = vec![self.completion];
+        for (index, (state, port)) in self.states.iter().zip(&ports).enumerate() {
+            let state_index = index as u32;
+            for bank in state.banks.lists() {
+                if bank.len() != port.planes.len() {
+                    return defect(D::BankPlanes { state: state_index });
+                }
+                for (&slot, &plane) in bank.iter().zip(&port.planes) {
+                    let fits = match (storage(slot), storage(plane)) {
+                        (Some(Storage::Output(bank)), Some(Storage::Input(entry))) => {
+                            same_need(bank, entry)
+                        }
+                        _ => false,
+                    };
+                    if !fits {
+                        return defect(D::BankSlot {
+                            state: state_index,
+                            slot,
+                        });
+                    }
+                    if roles.contains(&slot) {
+                        return defect(D::SharedSlot(slot));
+                    }
+                    roles.push(slot);
+                }
+            }
+        }
+        for (index, entry) in described.storage.iter().enumerate() {
+            let slot = Slot(index as u32);
+            if matches!(entry, Storage::Output(_) | Storage::Alias(_)) && !roles.contains(&slot) {
+                return defect(D::HiddenResult(slot));
+            }
+        }
+        for &slot in &roles {
+            if !described
+                .stages
+                .iter()
+                .any(|stage| stage.writes.contains(&slot))
+            {
+                return defect(D::Unwritten(slot));
+            }
+        }
+        let recovers = update.decision.as_ref().map_or_else(Vec::new, |decision| {
+            decision
+                .arms
+                .iter()
+                .map(|arm| matches!(arm.action, StepAction::Recover(_)))
+                .collect()
+        });
+        Ok(CheckedChunk {
+            request,
+            target,
+            unit,
+            completion: self.completion,
+            states: self.states,
+            recovers,
+        })
+    }
+}
+
+/// Whether `kind` is the scalar fiber `fiber` in `kinds`.
+fn is_fiber(kinds: &Kinds, kind: KindRef, fiber: Fiber) -> bool {
+    matches!(kinds.get(kind), Some(Kind::Fiber(f)) if kinds.get_fiber(*f) == Some(&fiber))
+}
+
+/// Whether an input is in the supported chunk profile: a scalar Bool or Int
+/// laid out as I32, or a Real laid out as F32, in one plane with no shape
+/// fields or assumptions.
+fn scalar_port(unit: &Unit, port: &InputPort) -> bool {
+    let scalar = match unit.layouts.get(port.layout) {
+        Some(Layout::Scalar(scalar)) => *scalar,
+        _ => return false,
+    };
+    let fits = match scalar {
+        Scalar::I32 => {
+            is_fiber(&unit.kinds, port.kind, Fiber::Bool)
+                || is_fiber(&unit.kinds, port.kind, Fiber::Int)
+        }
+        Scalar::F32 => is_fiber(&unit.kinds, port.kind, Fiber::Real),
+        Scalar::I64 | Scalar::F64 => false,
+    };
+    fits && port.planes.len() == 1 && port.shape.is_empty() && port.assumes.is_empty()
+}
+
+/// Whether two slots have the same storage requirements.
+fn same_need(a: &Need, b: &Need) -> bool {
+    a.memory == b.memory
+        && a.element_bytes == b.element_bytes
+        && a.align == b.align
+        && a.capacity == b.capacity
+}
+
+impl ChunkBanks {
+    /// The bank holding the State after `completed` committed attempts, or
+    /// `None` where the State is its entry input.
+    pub fn selected(&self, completed: u32) -> Option<&[Slot]> {
+        match (completed, self) {
+            (0, _) => None,
+            (_, ChunkBanks::Final(bank)) => Some(bank),
+            (completed, ChunkBanks::Alternating(banks)) => {
+                Some(&banks[((completed - 1) % 2) as usize])
+            }
+        }
+    }
+
+    /// Every bank, in bank order.
+    fn lists(&self) -> &[Vec<Slot>] {
+        match self {
+            ChunkBanks::Final(bank) => std::slice::from_ref(bank),
+            ChunkBanks::Alternating(banks) => banks,
+        }
+    }
+}
+
+impl CheckedChunk {
+    pub fn request(&self) -> &ChunkRequest {
+        &self.request
+    }
+
+    pub fn target(&self) -> Target {
+        self.target
+    }
+
+    pub fn unit(&self) -> &Checked {
+        &self.unit
+    }
+
+    pub fn completion(&self) -> Slot {
+        self.completion
+    }
+
+    pub fn states(&self) -> &[ChunkState] {
+        &self.states
+    }
+
+    /// Decode a retired chunk's completion record, its eight bytes as read,
+    /// for a chunk entered at version `entry`. The count must lie within
+    /// the request's attempts. The budget is reported only after every
+    /// allowed attempt committed. The predicate is reported only for a
+    /// request with one, after any count. A recovery names a recovery arm
+    /// of the update's decision, with an attempt left to select it. The
+    /// published version is computed without wrapping. This checks the
+    /// record's consistency, not that code computed it correctly.
+    pub fn complete(&self, record: [u8; 8], entry: Version) -> Result<Completed, CompletionDefect> {
+        let word = |at: usize| {
+            i32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
+        };
+        let attempts = self.request.attempts;
+        let completed = u32::try_from(word(0))
+            .ok()
+            .filter(|&completed| completed <= attempts)
+            .ok_or(CompletionDefect::Count)?;
+        let stop = match word(4) {
+            -1 if completed == attempts => ChunkStop::Budget,
+            -1 => return Err(CompletionDefect::Budget),
+            -2 if self.request.until.is_some() => ChunkStop::Until,
+            -2 => return Err(CompletionDefect::Until),
+            arm if arm >= 0 => {
+                let recovers = self.recovers.get(arm as usize).copied().unwrap_or(false);
+                if !recovers || completed == attempts {
+                    return Err(CompletionDefect::Recovery);
+                }
+                ChunkStop::Recovery { arm: arm as u32 }
+            }
+            _ => return Err(CompletionDefect::Code),
+        };
+        let version = entry
+            .0
+            .checked_add(u64::from(completed))
+            .map(Version)
+            .ok_or(CompletionDefect::Version)?;
+        Ok(Completed {
+            completed,
+            version,
+            stop,
+        })
+    }
+}
+
 // Kinds: logical value structure
 
 impl Field {

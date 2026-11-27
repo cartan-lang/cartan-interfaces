@@ -102,6 +102,507 @@ mod decisions {
     }
 }
 
+mod chunks {
+    use crate::*;
+    use std::sync::Arc;
+
+    const X: StateId = StateId(0);
+    const Y: StateId = StateId(1);
+    const P: ParamId = ParamId(0);
+    const CHUNK: UpdateId = UpdateId(0);
+
+    fn fiber(kinds: &mut Kinds, fiber: Fiber) -> KindRef {
+        let fiber = kinds.fiber(fiber);
+        kinds.define(Kind::Fiber(fiber))
+    }
+
+    /// A program whose one update writes `x` and `y`, both Int, with a Real
+    /// Param `p`. A decided update has the roster `ok | retry`, `ok`
+    /// committing. Also its Bool kind, for a predicate.
+    fn program(decided: bool) -> (Program, KindRef) {
+        let mut program = Program::default();
+        let int = fiber(&mut program.kinds, Fiber::Int);
+        let real = fiber(&mut program.kinds, Fiber::Real);
+        let boolean = fiber(&mut program.kinds, Fiber::Bool);
+        for (node, label, kind) in [
+            (Node::State(X), "x", int),
+            (Node::State(Y), "y", int),
+            (Node::Param(P), "p", real),
+        ] {
+            program.declared.push(Declared {
+                node,
+                label: label.into(),
+                kind,
+                written: None,
+            });
+        }
+        let text = Arc::new(SourceText {
+            name: None,
+            text: "ok retry".into(),
+        });
+        let site = |bytes| WrittenRange {
+            source: text.clone(),
+            bytes,
+        };
+        let decision = decided.then(|| StepDecision {
+            expression: Expression {
+                node: Node::Derived(DerivedId(9)),
+                kind: int,
+            },
+            arms: vec![
+                StepArm {
+                    variant: "ok".into(),
+                    location: site(0..2),
+                    action: StepAction::Commit,
+                },
+                StepArm {
+                    variant: "retry".into(),
+                    location: site(3..8),
+                    action: StepAction::Recover(Vec::new()),
+                },
+            ],
+        });
+        program.updates.push(Update {
+            id: CHUNK,
+            writes: vec![X, Y],
+            decision,
+        });
+        (program, boolean)
+    }
+
+    fn need(element_bytes: u32) -> Need {
+        Need {
+            memory: Memory::Linear,
+            element_bytes,
+            align: 4,
+            capacity: Capacity(Vec::new()),
+        }
+    }
+
+    fn slots(slots: &[u32]) -> Vec<Slot> {
+        slots.iter().map(|&slot| Slot(slot)).collect()
+    }
+
+    /// `step { x <- y, y <- x }` with the whole bounded loop fused into one
+    /// invocation. Slots: entry `x` 0 and `y` 1, final `x` 2 and `y` 3,
+    /// completion 4, the Param 5.
+    fn swap() -> Chunk {
+        let mut unit = Unit::default();
+        let int = fiber(&mut unit.kinds, Fiber::Int);
+        let real = fiber(&mut unit.kinds, Fiber::Real);
+        let i32 = unit.layouts.define(Layout::Scalar(Scalar::I32));
+        let f32 = unit.layouts.define(Layout::Scalar(Scalar::F32));
+        let port = |node, kind, layout, slot| InputPort {
+            node,
+            kind,
+            layout,
+            shape: Vec::new(),
+            planes: vec![Slot(slot)],
+            assumes: Vec::new(),
+        };
+        unit.inputs = vec![
+            port(Node::State(X), int, i32, 0),
+            port(Node::State(Y), int, i32, 1),
+            port(Node::Param(P), real, f32, 5),
+        ];
+        unit.storage = vec![
+            Storage::Input(need(4)),
+            Storage::Input(need(4)),
+            Storage::Output(need(4)),
+            Storage::Output(need(4)),
+            Storage::Output(need(8)),
+            Storage::Input(need(4)),
+        ];
+        unit.stages = vec![Stage {
+            entry: "chunk".into(),
+            reads: slots(&[0, 1, 5]),
+            writes: slots(&[2, 3, 4]),
+            ..Stage::default()
+        }];
+        Chunk {
+            unit,
+            completion: Slot(4),
+            states: vec![
+                ChunkState {
+                    input: 0,
+                    banks: ChunkBanks::Final(slots(&[2])),
+                },
+                ChunkState {
+                    input: 1,
+                    banks: ChunkBanks::Final(slots(&[3])),
+                },
+            ],
+        }
+    }
+
+    fn request(attempts: u32) -> ChunkRequest {
+        ChunkRequest {
+            update: CHUNK,
+            until: None,
+            attempts,
+        }
+    }
+
+    fn record(count: i32, code: i32) -> [u8; 8] {
+        let mut record = [0; 8];
+        record[..4].copy_from_slice(&count.to_le_bytes());
+        record[4..].copy_from_slice(&code.to_le_bytes());
+        record
+    }
+
+    fn refused(chunk: Chunk, request: ChunkRequest) -> ChunkRefusal {
+        let (program, _) = program(true);
+        chunk
+            .check(&program, request, Target::Wasm)
+            .expect_err("a refused chunk")
+    }
+
+    #[test]
+    fn a_fused_swap_publishes_each_state_from_its_one_bank() {
+        let (program, _) = program(true);
+        let chunk = swap().check(&program, request(3), Target::Wasm).unwrap();
+        assert_eq!(chunk.target(), Target::Wasm);
+        assert_eq!(chunk.completion(), Slot(4));
+        let [x, y] = chunk.states() else {
+            panic!("two written States");
+        };
+        // no committed attempt publishes the entry inputs
+        assert_eq!(x.banks.selected(0), None);
+        assert_eq!(x.banks.selected(3), Some(&[Slot(2)][..]));
+        assert_eq!(y.banks.selected(1), Some(&[Slot(3)][..]));
+        let entry = Version(10);
+        assert_eq!(
+            chunk.complete(record(3, -1), entry),
+            Ok(Completed {
+                completed: 3,
+                version: Version(13),
+                stop: ChunkStop::Budget,
+            })
+        );
+        // a recovery on the third attempt keeps the two committed before it
+        assert_eq!(
+            chunk.complete(record(2, 1), entry),
+            Ok(Completed {
+                completed: 2,
+                version: Version(12),
+                stop: ChunkStop::Recovery { arm: 1 },
+            })
+        );
+        assert_eq!(
+            chunk.complete(record(0, 1), entry).map(|c| c.version),
+            Ok(entry)
+        );
+        for (count, code, defect) in [
+            (-1, -1, CompletionDefect::Count),
+            (4, -1, CompletionDefect::Count),
+            (1, -3, CompletionDefect::Code),
+            (i32::MIN, -1, CompletionDefect::Count),
+            (2, -1, CompletionDefect::Budget),
+            (0, -2, CompletionDefect::Until),
+            // the commit arm is no recovery
+            (2, 0, CompletionDefect::Recovery),
+            // an arm beyond the roster
+            (2, 2, CompletionDefect::Recovery),
+            // no attempt was left to recover in
+            (3, 1, CompletionDefect::Recovery),
+        ] {
+            assert_eq!(
+                chunk.complete(record(count, code), entry),
+                Err(defect),
+                "({count}, {code})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_predicate_stops_a_chunk_on_entry_or_after_any_committed_attempt() {
+        let (program, boolean) = program(true);
+        let mut asked = request(3);
+        asked.until = Some(Expression {
+            node: Node::Derived(DerivedId(4)),
+            kind: boolean,
+        });
+        let chunk = swap().check(&program, asked.clone(), Target::Wasm).unwrap();
+        for completed in [0, 1, 3] {
+            assert_eq!(
+                chunk.complete(record(completed as i32, -2), Version(5)),
+                Ok(Completed {
+                    completed,
+                    version: Version(5 + u64::from(completed)),
+                    stop: ChunkStop::Until,
+                })
+            );
+        }
+        // a predicate true on entry publishes nothing new, at any version
+        let last = Version(u64::MAX);
+        assert_eq!(
+            chunk.complete(record(0, -2), last).map(|c| c.version),
+            Ok(last)
+        );
+        assert_eq!(
+            chunk.complete(record(1, -2), last),
+            Err(CompletionDefect::Version)
+        );
+        // the predicate is a scalar Bool
+        let int = program.declared[0].kind;
+        asked.until = asked.until.map(|until| Expression { kind: int, ..until });
+        assert_eq!(
+            swap().check(&program, asked, Target::Wasm).unwrap_err(),
+            ChunkRefusal::Defect(ChunkDefect::Until)
+        );
+    }
+
+    #[test]
+    fn alternating_banks_hold_odd_and_even_commits_of_every_state() {
+        let mut chunk = swap();
+        chunk.unit.storage.push(Storage::Output(need(4)));
+        chunk.unit.storage.push(Storage::Output(need(4)));
+        chunk.unit.stages[0].writes = slots(&[2, 3, 6, 7, 4]);
+        chunk.states[0].banks = ChunkBanks::Alternating([slots(&[2]), slots(&[6])]);
+        chunk.states[1].banks = ChunkBanks::Alternating([slots(&[3]), slots(&[7])]);
+        let mixed = {
+            let mut mixed = chunk.clone();
+            mixed.states[1].banks = ChunkBanks::Final(slots(&[3]));
+            mixed.unit.storage.pop();
+            mixed.unit.stages[0].writes = slots(&[2, 3, 6, 4]);
+            mixed
+        };
+        let (program, _) = program(true);
+        let chunk = chunk.check(&program, request(4), Target::Wasm).unwrap();
+        let x = &chunk.states()[0].banks;
+        assert_eq!(x.selected(0), None);
+        assert_eq!(x.selected(1), Some(&[Slot(2)][..]));
+        assert_eq!(x.selected(2), Some(&[Slot(6)][..]));
+        assert_eq!(x.selected(3), Some(&[Slot(2)][..]));
+        assert_eq!(chunk.states()[1].banks.selected(4), Some(&[Slot(7)][..]));
+        assert_eq!(
+            refused(mixed, request(4)),
+            ChunkRefusal::Defect(ChunkDefect::BankForm)
+        );
+    }
+
+    #[test]
+    fn an_unconditional_update_has_no_arm_to_recover_in() {
+        let (program, _) = program(false);
+        let chunk = swap().check(&program, request(2), Target::Wasm).unwrap();
+        assert_eq!(
+            chunk.complete(record(2, -1), Version(0)).map(|c| c.stop),
+            Ok(ChunkStop::Budget)
+        );
+        assert_eq!(
+            chunk.complete(record(1, 1), Version(0)),
+            Err(CompletionDefect::Recovery)
+        );
+    }
+
+    #[test]
+    fn a_request_names_an_update_and_a_count_a_record_holds() {
+        let (program, _) = program(true);
+        let largest = i32::MAX as u32;
+        assert!(swap()
+            .check(&program, request(largest), Target::Wasm)
+            .is_ok());
+        for (asked, defect) in [
+            (request(0), ChunkDefect::Attempts),
+            (request(largest + 1), ChunkDefect::Attempts),
+            (
+                ChunkRequest {
+                    update: UpdateId(5),
+                    ..request(1)
+                },
+                ChunkDefect::Update,
+            ),
+        ] {
+            assert_eq!(refused(swap(), asked), ChunkRefusal::Defect(defect));
+        }
+    }
+
+    #[test]
+    fn a_malformed_description_is_refused_before_anything_runs() {
+        type Change = fn(&mut Chunk);
+        let cases: Vec<(Change, ChunkDefect)> = vec![
+            (
+                |chunk| {
+                    let port = &chunk.unit.inputs[0];
+                    let output = OutputPort {
+                        demand: Demand::Value(Node::State(X)),
+                        kind: port.kind,
+                        layout: port.layout,
+                        shape: Vec::new(),
+                        planes: vec![Slot(2)],
+                    };
+                    chunk.unit.outputs.push(output);
+                },
+                ChunkDefect::Results,
+            ),
+            (
+                |chunk| chunk.unit.inputs[2].node = Node::Derived(DerivedId(3)),
+                ChunkDefect::DerivedInput { input: 2 },
+            ),
+            (
+                |chunk| chunk.unit.inputs[1].node = Node::State(X),
+                ChunkDefect::InputRepeated { input: 1 },
+            ),
+            (
+                |chunk| chunk.states.reverse(),
+                ChunkDefect::StateInput { state: 0 },
+            ),
+            (
+                |chunk| {
+                    chunk.states.pop();
+                },
+                ChunkDefect::StateInput { state: 1 },
+            ),
+            (
+                |chunk| chunk.states[1].input = 2,
+                ChunkDefect::StateInput { state: 1 },
+            ),
+            (
+                |chunk| chunk.states[0].input = 7,
+                ChunkDefect::StateInput { state: 0 },
+            ),
+            (
+                // the input is a Bool, the program's State an Int
+                |chunk| {
+                    let boolean = fiber(&mut chunk.unit.kinds, Fiber::Bool);
+                    chunk.unit.inputs[1].kind = boolean;
+                },
+                ChunkDefect::StateKind { state: 1 },
+            ),
+            (
+                |chunk| chunk.states[0].banks = ChunkBanks::Final(Vec::new()),
+                ChunkDefect::BankPlanes { state: 0 },
+            ),
+            (
+                // an entry input is no bank
+                |chunk| chunk.states[0].banks = ChunkBanks::Final(slots(&[0])),
+                ChunkDefect::BankSlot {
+                    state: 0,
+                    slot: Slot(0),
+                },
+            ),
+            (
+                |chunk| chunk.unit.storage[3] = Storage::Scratch(need(4)),
+                ChunkDefect::BankSlot {
+                    state: 1,
+                    slot: Slot(3),
+                },
+            ),
+            (
+                |chunk| chunk.unit.storage[2] = Storage::Output(need(8)),
+                ChunkDefect::BankSlot {
+                    state: 0,
+                    slot: Slot(2),
+                },
+            ),
+            (
+                |chunk| {
+                    let mut aligned = need(4);
+                    aligned.align = 8;
+                    chunk.unit.storage[2] = Storage::Output(aligned);
+                },
+                ChunkDefect::BankSlot {
+                    state: 0,
+                    slot: Slot(2),
+                },
+            ),
+            (
+                |chunk| chunk.states[1].banks = ChunkBanks::Final(slots(&[2])),
+                ChunkDefect::SharedSlot(Slot(2)),
+            ),
+            (
+                // one bank of a State used for both of its banks
+                |chunk| {
+                    chunk.states[0].banks = ChunkBanks::Alternating([slots(&[2]), slots(&[2])]);
+                    chunk.states[1].banks = ChunkBanks::Alternating([slots(&[3]), slots(&[3])]);
+                },
+                ChunkDefect::SharedSlot(Slot(2)),
+            ),
+            (
+                |chunk| {
+                    chunk.unit.storage.push(Storage::Output(need(4)));
+                    chunk.unit.stages[0].writes.push(Slot(6));
+                },
+                ChunkDefect::HiddenResult(Slot(6)),
+            ),
+            (
+                |chunk| chunk.unit.storage.push(Storage::Alias(Slot(0))),
+                ChunkDefect::HiddenResult(Slot(6)),
+            ),
+            (
+                |chunk| chunk.unit.storage[4] = Storage::Output(need(4)),
+                ChunkDefect::Completion,
+            ),
+            (|chunk| chunk.completion = Slot(0), ChunkDefect::Completion),
+            (|chunk| chunk.completion = Slot(3), ChunkDefect::Completion),
+            (
+                |chunk| chunk.unit.stages[0].writes = slots(&[2, 4]),
+                ChunkDefect::Unwritten(Slot(3)),
+            ),
+            (
+                |chunk| chunk.unit.stages[0].writes = slots(&[2, 3]),
+                ChunkDefect::Unwritten(Slot(4)),
+            ),
+        ];
+        for (index, (change, defect)) in cases.into_iter().enumerate() {
+            let mut chunk = swap();
+            change(&mut chunk);
+            assert_eq!(
+                refused(chunk, request(3)),
+                ChunkRefusal::Defect(defect),
+                "case {index}"
+            );
+        }
+        // the unit's own defects come first
+        let mut chunk = swap();
+        chunk.unit.stages[0].writes.push(Slot(0));
+        assert!(matches!(
+            refused(chunk, request(3)),
+            ChunkRefusal::Unit(Refusal::Defect(_))
+        ));
+    }
+
+    #[test]
+    fn a_description_outside_the_scalar_profile_is_unsupported() {
+        let (program, _) = program(true);
+        assert_eq!(
+            swap()
+                .check(&program, request(3), Target::Cuda)
+                .unwrap_err(),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Target)
+        );
+        // one owner: Wasm's Linear memory, Metal's Device(0)
+        assert_eq!(
+            swap()
+                .check(&program, request(3), Target::Metal)
+                .unwrap_err(),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Memory(Slot(0)))
+        );
+        let mut metal = swap();
+        for storage in &mut metal.unit.storage {
+            if let Storage::Input(need) | Storage::Output(need) = storage {
+                need.memory = Memory::Device(0);
+            }
+        }
+        assert!(metal.check(&program, request(3), Target::Metal).is_ok());
+        let mut wide = swap();
+        let f64 = wide.unit.layouts.define(Layout::Scalar(Scalar::F64));
+        wide.unit.inputs[2].layout = f64;
+        wide.unit.storage[5] = Storage::Input(need(8));
+        assert_eq!(
+            refused(wide, request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
+        );
+        let mut launched = swap();
+        launched.unit.stages[0].extent = Some(ShapeEntry::Fixed(ShapeValue::Length(4)));
+        launched.unit.stages[0].writes = slots(&[2, 3, 4]);
+        assert_eq!(
+            refused(launched, request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Stage(0))
+        );
+    }
+}
+
 mod kind {
     use crate::*;
 
