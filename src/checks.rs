@@ -121,7 +121,7 @@ impl Chunk {
                 return defect(D::Until);
             }
         }
-        let unit = self.unit.check().map_err(ChunkRefusal::Unit)?;
+        let mut unit = self.unit.check().map_err(ChunkRefusal::Unit)?;
         let described = unit.unit();
         if !described.outputs.is_empty() || !described.selected.is_empty() {
             return defect(D::Results);
@@ -138,26 +138,16 @@ impl Chunk {
                 }
             }
         }
-        if !described.shape_fields.is_empty() || !described.stencils.is_empty() {
+        if !described.stencils.is_empty()
+            || described.storage.iter().any(|slot| {
+                matches!(slot, Storage::Scratch(need) if need.capacity.0.iter().any(|entry| runtime_shape(entry).is_some()))
+            })
+        {
             return unsupported(ChunkUnsupported::Shape);
         }
-        for (index, stage) in described.stages.iter().enumerate() {
-            if stage.extent.is_some()
-                || stage.window.is_some()
-                || !stage.uses.is_empty()
-                || !stage.determines.is_empty()
-            {
-                return unsupported(ChunkUnsupported::Stage(index as u32));
-            }
-            if described.stages[..index]
-                .iter()
-                .any(|earlier| earlier.entry == stage.entry)
-            {
-                return unsupported(ChunkUnsupported::Entry(index as u32));
-            }
-        }
         let mut nodes = BTreeSet::new();
-        let mut planes: Vec<Slot> = Vec::new();
+        let mut planes = vec![None; described.storage.len()];
+        let mut held_shapes = vec![false; described.shape_fields.len()];
         for (index, port) in described.inputs.iter().enumerate() {
             let input = index as u32;
             if matches!(port.node, Node::Derived(_)) {
@@ -179,25 +169,20 @@ impl Chunk {
             {
                 return defect(D::InputKind { input });
             }
-            for &plane in &port.planes {
-                if planes.contains(&plane) {
-                    return defect(D::SharedSlot(plane));
-                }
-                planes.push(plane);
-            }
-            let one_element = port.planes.iter().all(|&plane| {
-                matches!(described.storage.get(plane.0 as usize),
-                    Some(Storage::Input(need))
-                        if need.capacity.0.is_empty() && aligned_words(need.align))
-            });
-            if !one_element || !scalar_port(described, port) {
+            let Some(view) = chunk_plane(described, port) else {
                 return unsupported(ChunkUnsupported::Input(input));
+            };
+            let plane = port.planes[0];
+            if planes[plane.0 as usize].replace(view).is_some() {
+                return defect(D::SharedSlot(plane));
+            }
+            if let Some(shape) = view.domain.and_then(runtime_shape) {
+                held_shapes[shape.0 as usize] = true;
             }
         }
         for (index, entry) in described.storage.iter().enumerate() {
-            let slot = Slot(index as u32);
-            if matches!(entry, Storage::Input(_)) && !planes.contains(&slot) {
-                return defect(D::UnboundInput(slot));
+            if matches!(entry, Storage::Input(_)) && planes[index].is_none() {
+                return defect(D::UnboundInput(Slot(index as u32)));
             }
         }
         if self.states.len() != update.writes.len() {
@@ -237,9 +222,15 @@ impl Chunk {
         // Each result slot in the order its role is stated: the completion
         // record, then each State's banks.
         let mut roles = vec![self.completion];
+        let mut required = vec![self.completion];
+        let mut bank_governs = Vec::new();
         for (index, (state, port)) in self.states.iter().zip(&ports).enumerate() {
             let state_index = index as u32;
-            for bank in state.banks.lists() {
+            let view = planes[port.planes[0].0 as usize].expect("checked input plane");
+            if view.domain.is_some() && !alternating(&state.banks) {
+                return defect(D::BankForm);
+            }
+            for (index, bank) in state.banks.lists().iter().enumerate() {
                 if bank.len() != port.planes.len() {
                     return defect(D::BankPlanes { state: state_index });
                 }
@@ -260,6 +251,15 @@ impl Chunk {
                         return defect(D::SharedSlot(slot));
                     }
                     roles.push(slot);
+                    if index == 0 || request.attempts > 1 {
+                        required.push(slot);
+                    }
+                    // A bank inherits the validated input port's layout and
+                    // whole domain, including the origin of an empty Array.
+                    planes[slot.0 as usize] = Some(view);
+                    if let Some(field) = view.domain.and_then(runtime_shape) {
+                        bank_governs.push((slot, field));
+                    }
                 }
             }
         }
@@ -269,7 +269,7 @@ impl Chunk {
                 return defect(D::HiddenResult(slot));
             }
         }
-        for &slot in &roles {
+        for slot in required {
             if !described
                 .stages
                 .iter()
@@ -277,6 +277,13 @@ impl Chunk {
             {
                 return defect(D::Unwritten(slot));
             }
+        }
+        check_chunk_stages(described, &planes)?;
+        if held_shapes.contains(&false) {
+            return unsupported(ChunkUnsupported::Shape);
+        }
+        for (bank, field) in bank_governs {
+            unit.governs[bank.0 as usize].push(field);
         }
         let recovers = update.decision.as_ref().map_or_else(Vec::new, |decision| {
             decision
@@ -301,23 +308,186 @@ fn is_fiber(kinds: &Kinds, kind: KindRef, fiber: Fiber) -> bool {
     matches!(kinds.get(kind), Some(Kind::Fiber(f)) if kinds.get_fiber(*f) == Some(&fiber))
 }
 
-/// Whether an input is in the supported chunk profile: a scalar Bool or Int
-/// laid out as I32, or a Real laid out as F32, in one plane with no shape
-/// fields or assumptions.
-fn scalar_port(unit: &Unit, port: &InputPort) -> bool {
-    let scalar = match unit.layouts.get(port.layout) {
-        Some(Layout::Scalar(scalar)) => *scalar,
-        _ => return false,
+/// The part of a checked input port inherited by its bank planes.
+#[derive(Clone, Copy)]
+struct ChunkPlane<'a> {
+    layout: LayoutRef,
+    domain: Option<&'a ShapeEntry>,
+}
+
+fn chunk_plane<'a>(unit: &Unit, port: &'a InputPort) -> Option<ChunkPlane<'a>> {
+    let [slot] = port.planes.as_slice() else {
+        return None;
     };
-    let fits = match scalar {
-        Scalar::I32 => {
-            is_fiber(&unit.kinds, port.kind, Fiber::Bool)
-                || is_fiber(&unit.kinds, port.kind, Fiber::Int)
+    let Storage::Input(need) = unit.storage.get(slot.0 as usize)? else {
+        return None;
+    };
+    if !aligned_words(need.align) || !port.assumes.is_empty() {
+        return None;
+    }
+    let (fiber, scalar, domain) = match (unit.kinds.get(port.kind)?, unit.layouts.get(port.layout)?)
+    {
+        (Kind::Fiber(fiber), Layout::Scalar(scalar)) if need.capacity.0.is_empty() => {
+            (*fiber, *scalar, None)
         }
-        Scalar::F32 => is_fiber(&unit.kinds, port.kind, Fiber::Real),
-        Scalar::I64 | Scalar::F64 => false,
+        (Kind::Array { element, axes }, Layout::Array(layout)) if axes == &[AxisKind::Closed] => {
+            let (Layout::Scalar(scalar), [domain]) =
+                (unit.layouts.get(*layout)?, port.shape.as_slice())
+            else {
+                return None;
+            };
+            if need.element_bytes != 4 || !need.capacity.matches_sites(domain, 1) {
+                return None;
+            }
+            (*element, *scalar, Some(domain))
+        }
+        _ => return None,
     };
-    fits && port.planes.len() == 1 && port.shape.is_empty() && port.assumes.is_empty()
+    match (unit.kinds.get_fiber(fiber)?, scalar) {
+        (Fiber::Bool | Fiber::Int, Scalar::I32) | (Fiber::Real, Scalar::F32) => Some(ChunkPlane {
+            layout: port.layout,
+            domain,
+        }),
+        _ => None,
+    }
+}
+
+fn check_chunk_stages(unit: &Unit, planes: &[Option<ChunkPlane<'_>>]) -> Result<(), ChunkRefusal> {
+    let mut entries: HashMap<&str, &Stage> = HashMap::new();
+    let mut ready: Vec<_> = unit
+        .storage
+        .iter()
+        .map(|slot| matches!(slot, Storage::Input(_)))
+        .collect();
+    let domain = |slot: &Slot| planes[slot.0 as usize].and_then(|plane| plane.domain);
+    for (index, stage) in unit.stages.iter().enumerate() {
+        let index = index as u32;
+        // A shaped stage writes Array banks over their complete inherited
+        // domain. Extent-free stages write only scalar state or control.
+        if stage.window.is_some()
+            || !stage.determines.is_empty()
+            || stage.extent.as_ref().is_some_and(|extent| {
+                !planes
+                    .iter()
+                    .flatten()
+                    .any(|plane| plane.domain == Some(extent))
+            })
+            || stage
+                .writes
+                .iter()
+                .any(|slot| domain(slot) != stage.extent.as_ref())
+        {
+            return Err(ChunkRefusal::Unsupported(ChunkUnsupported::Stage(index)));
+        }
+        let fields = stage
+            .reads
+            .iter()
+            .chain(&stage.writes)
+            .filter_map(|slot| domain(slot).and_then(runtime_shape));
+        require_governing_shapes(index, stage, fields)
+            .map_err(|defect| ChunkRefusal::Unit(Refusal::Defect(defect)))?;
+        for &slot in &stage.reads {
+            if !ready[slot.0 as usize] {
+                return Err(ChunkRefusal::Defect(ChunkDefect::ReadBeforeWrite {
+                    stage: index,
+                    slot,
+                }));
+            }
+        }
+        for slot in &stage.writes {
+            ready[slot.0 as usize] = true;
+        }
+        if let Some(first) = entries.get(stage.entry.as_str()) {
+            if !same_chunk_entry(unit, planes, first, stage) {
+                return Err(ChunkRefusal::Unsupported(ChunkUnsupported::Entry(index)));
+            }
+        } else {
+            entries.insert(stage.entry.as_str(), stage);
+        }
+    }
+    Ok(())
+}
+
+fn same_chunk_entry(
+    unit: &Unit,
+    planes: &[Option<ChunkPlane<'_>>],
+    first: &Stage,
+    other: &Stage,
+) -> bool {
+    // Slots and shape IDs can change between calls. The kernel still sees
+    // the same meanings at the same frame positions, including repetitions.
+    let same_shape = |left: &ShapeEntry, right: &ShapeEntry| match (left, right) {
+        (ShapeEntry::Runtime(left), ShapeEntry::Runtime(right)) => first
+            .uses
+            .iter()
+            .position(|field| field == left)
+            .is_some_and(|pos| other.uses.get(pos) == Some(right)),
+        _ => left == right,
+    };
+    let same_extent = |left: Option<&ShapeEntry>, right: Option<&ShapeEntry>| match (left, right) {
+        (Some(left), Some(right)) => same_shape(left, right),
+        (None, None) => true,
+        _ => false,
+    };
+    if first.reads.len() != other.reads.len()
+        || first.writes.len() != other.writes.len()
+        || !same_repetitions(&first.uses, &other.uses, |field| field.0)
+        || !first.uses.iter().zip(&other.uses).all(|(left, right)| {
+            unit.shape_fields[left.0 as usize] == unit.shape_fields[right.0 as usize]
+        })
+        || !same_extent(first.extent.as_ref(), other.extent.as_ref())
+    {
+        return false;
+    }
+    let slots = |stage: &Stage| {
+        stage
+            .reads
+            .iter()
+            .chain(&stage.writes)
+            .copied()
+            .collect::<Vec<_>>()
+    };
+    let left = slots(first);
+    let right = slots(other);
+    same_repetitions(&left, &right, |slot| slot.0)
+        && left.into_iter().zip(right).all(|(left, right)| {
+            let left = left.0 as usize;
+            let right = right.0 as usize;
+            let same_port = match (planes[left], planes[right]) {
+                (Some(left), Some(right)) => {
+                    left.layout == right.layout && same_extent(left.domain, right.domain)
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            let need = |slot| match &unit.storage[slot] {
+                Storage::Input(need) | Storage::Output(need) | Storage::Scratch(need) => Some(need),
+                Storage::Alias(_) => None,
+            };
+            let (Some(left), Some(right)) = (need(left), need(right)) else {
+                return false;
+            };
+            same_port
+                && left.memory == right.memory
+                && left.element_bytes == right.element_bytes
+                && left.align == right.align
+                && left.capacity.0.len() == right.capacity.0.len()
+                && left
+                    .capacity
+                    .0
+                    .iter()
+                    .zip(&right.capacity.0)
+                    .all(|(left, right)| same_shape(left, right))
+        })
+}
+
+fn same_repetitions<T>(left: &[T], right: &[T], id: impl Fn(&T) -> u32) -> bool {
+    let mut seen_left = HashMap::new();
+    let mut seen_right = HashMap::new();
+    left.len() == right.len()
+        && left.iter().zip(right).enumerate().all(|(index, (a, b))| {
+            seen_left.entry(id(a)).or_insert(index) == seen_right.entry(id(b)).or_insert(index)
+        })
 }
 
 /// Whether an alignment places every element on a four-byte word boundary.
@@ -1473,6 +1643,29 @@ impl Governed<'_> {
     }
 }
 
+fn runtime_shape(entry: &ShapeEntry) -> Option<ShapeRef> {
+    match entry {
+        ShapeEntry::Runtime(field) => Some(*field),
+        ShapeEntry::Fixed(_) => None,
+    }
+}
+
+fn require_governing_shapes(
+    index: u32,
+    stage: &Stage,
+    fields: impl IntoIterator<Item = ShapeRef>,
+) -> Result<(), Defect> {
+    for field in fields {
+        if !stage.uses.contains(&field) {
+            return Err(Defect::GoverningShapeUnused {
+                stage: index,
+                field,
+            });
+        }
+    }
+    Ok(())
+}
+
 impl ShapeField {
     fn checked_words(self) -> Option<u32> {
         match self {
@@ -1877,10 +2070,7 @@ impl Unit {
                     port: at,
                     plane: Plane(plane),
                 })?;
-            let runtime = |fact: usize| match &port.shape[fact] {
-                ShapeEntry::Runtime(field) => Some(*field),
-                ShapeEntry::Fixed(_) => None,
-            };
+            let runtime = |fact: usize| runtime_shape(&port.shape[fact]);
             if input {
                 for field in (0..port.shape.len()).filter_map(runtime) {
                     produced[field.0 as usize] = true;
@@ -2080,14 +2270,7 @@ impl Unit {
                     }
                 }
                 // Result writes consume the governing shape values.
-                for field in &governs[slot.0 as usize] {
-                    if !stage.uses.contains(field) {
-                        return Err(Defect::GoverningShapeUnused {
-                            stage: index,
-                            field: *field,
-                        });
-                    }
-                }
+                require_governing_shapes(index, stage, governs[slot.0 as usize].iter().copied())?;
             }
             if let Some(window) = &stage.window {
                 self.check_window(index, stage, window, &latest_writers)?;

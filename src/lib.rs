@@ -1585,8 +1585,8 @@ pub enum Defect {
     /// A shape value has more than one producer: two stages, or a stage and
     /// an input.
     ShapeProducedTwice(ShapeRef),
-    /// A stage omits a shape dependency of a result plane it writes or a
-    /// stencil source it reads.
+    /// A stage omits a required shape dependency of a plane it reads or
+    /// writes.
     GoverningShapeUnused {
         stage: u32,
         field: ShapeRef,
@@ -1861,6 +1861,13 @@ pub struct ChunkRequest {
 ///   arm roster is never reported as a terminal code that the record
 ///   reads as valid.
 /// - Inputs are never written, which [`Unit::check`] also enforces.
+/// - An Array bank has the layout and whole domain of its entry State,
+///   including the origin when it is empty. Each shaped stage writes
+///   complete bank planes over their inherited domain. A scalar decision
+///   may read a held Array using its domain.
+/// - Stages may reuse an entry name for the same kernel and positional frame
+///   interface. The supplier ensures that each use of that name executes the
+///   intended computation.
 ///
 /// The runtime's part:
 /// - Before submitting, it confirms that the checked chunk answers the
@@ -1881,9 +1888,7 @@ pub struct ChunkRequest {
 ///   decoding refuses, publishes nothing and runs no command. The State
 ///   stays at the chunk's entry, and earlier publications are kept.
 ///
-/// Gap: Array States. A bank of an Array State would need the governing
-/// shapes an ordinary output port establishes, so Arrays are unsupported
-/// until those checks extend to banks.
+/// Gap: changing domains, other Array representations and multiple owners.
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub unit: Unit,
@@ -1942,14 +1947,24 @@ pub enum ChunkBanks {
 ///   and every input slot belongs to one of them. Each written State has its
 ///   own input port, in write order.
 /// - Every bank has its input's plane count and storage requirements.
-/// - The completion record and every bank slot are distinct outputs that
-///   some stage writes, and no other slot is a result.
+/// - The completion record and every bank slot are distinct outputs, and no
+///   other slot is a result. Some stage writes each output that the runtime
+///   could use. Every read is from an input or follows a declared writer.
 /// - The description fits the profile the contract supports so far:
 ///   - one owner: Linear memory for Wasm, `Device(0)` for Metal
 ///   - scalar Bool, Int and Real States and Params, laid out as I32 or F32
 ///     in one element aligned to a multiple of four
-///   - no shape value, stencil, extent or window
-///   - no two stages with one entry
+///   - closed rank-one Arrays of those scalar fibers, in one plane of
+///     four-byte elements, with capacity equal to their domain's count
+///     and alternating banks when written
+///   - domains are fixed or bound from inputs. Reads of an Array plane
+///     declare its runtime domain. A writer of an Array bank launches over
+///     the full inherited domain. A stage with an extent writes only such
+///     banks
+///   - no shape determination, shape-dependent scratch capacity, stencil or
+///     window
+///   - stages that share an entry have compatible frame roles, recurring
+///     slots and shape references, representations and extent positions
 ///
 /// It does not establish that code performs what [`Chunk`] obliges it to.
 #[derive(Clone, Debug)]
@@ -2021,7 +2036,7 @@ pub enum ChunkDefect {
     /// The written States do not correspond, in write order, to input ports
     /// of the update's written States.
     StateInput { state: u32 },
-    /// Written States take different bank forms.
+    /// Written States take different bank forms, or an Array has a single bank.
     BankForm,
     /// A bank does not have one slot per plane of its State's layout.
     BankPlanes { state: u32 },
@@ -2037,8 +2052,10 @@ pub enum ChunkDefect {
     /// A result slot, output or alias, that is neither the completion
     /// record nor a bank slot.
     HiddenResult(Slot),
-    /// The completion record or a bank slot is written by no stage.
+    /// The completion record or a bank the runtime could select has no writer.
     Unwritten(Slot),
+    /// A stage reads a slot that is not an input and has no preceding writer.
+    ReadBeforeWrite { stage: u32, slot: Slot },
 }
 
 /// A well-formed chunk description outside the profile the contract
@@ -2049,16 +2066,16 @@ pub enum ChunkUnsupported {
     Target,
     /// A slot outside the target's one memory.
     Memory(Slot),
-    /// An input that is not a scalar Bool, Int or Real laid out as I32 or
-    /// F32 in one element aligned to a multiple of four, or that has shape
-    /// fields or assumptions.
+    /// An input outside the chunk's scalar and rank-one Array
+    /// representations, or an input with shape assumptions.
     Input(u32),
-    /// A stage with an extent, a window or shape values.
+    /// A stage determines a shape, has a window, or writes a plane over an
+    /// extent other than that plane's inherited domain.
     Stage(u32),
-    /// A stage whose entry an earlier stage also names. Repeated entries
-    /// would need their frames compared, which this profile does not do.
+    /// A stage reuses an entry with an incompatible positional frame.
     Entry(u32),
-    /// Shape fields or stencils in the unit.
+    /// The unit declares a stencil, a shape-dependent scratch capacity or a
+    /// shape field that no Array input binds.
     Shape,
 }
 

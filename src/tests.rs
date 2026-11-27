@@ -738,7 +738,7 @@ mod chunks {
             refused(empty, request(3)),
             ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
         );
-        // a repeated entry would need its frames compared
+        // A repeated entry's read and write positions must agree.
         let mut split = swap();
         let mut second = split.unit.stages[0].clone();
         split.unit.stages[0].writes = slots(&[2, 3]);
@@ -758,6 +758,383 @@ mod chunks {
             refused(launched, request(3)),
             ChunkRefusal::Unsupported(ChunkUnsupported::Stage(0))
         );
+    }
+
+    const DOMAIN: ShapeRef = ShapeRef(0);
+    const OTHER_DOMAIN: ShapeRef = ShapeRef(1);
+    const ENTRY: Slot = Slot(0);
+    const FIRST: Slot = Slot(2);
+    const SECOND: Slot = Slot(3);
+    const CONTROL: Slot = Slot(4);
+    const COMPLETE: Slot = Slot(5);
+
+    fn array_need(domain: ShapeEntry) -> Need {
+        Need {
+            capacity: Capacity(vec![domain]),
+            ..need(4)
+        }
+    }
+
+    fn array_chunk(domain: ShapeEntry) -> (Program, Chunk) {
+        let (mut program, _) = program(true);
+        let element = program.kinds.fiber(Fiber::Int);
+        let kind = program.kinds.define(Kind::Array {
+            element,
+            axes: vec![AxisKind::Closed],
+        });
+        program.declared[0].kind = kind;
+        program.updates[0].writes = vec![X];
+        let mut unit = Unit {
+            kinds: program.kinds.clone(),
+            ..Unit::default()
+        };
+        let int = unit.layouts.define(Layout::Scalar(Scalar::I32));
+        let array = unit.layouts.define(Layout::Array(int));
+        let real = unit.layouts.define(Layout::Scalar(Scalar::F32));
+        unit.inputs = vec![
+            InputPort {
+                node: Node::State(X),
+                kind,
+                layout: array,
+                shape: vec![domain.clone()],
+                planes: vec![ENTRY],
+                assumes: vec![],
+            },
+            InputPort {
+                node: Node::Param(P),
+                kind: program.declared[2].kind,
+                layout: real,
+                shape: vec![],
+                planes: slots(&[1]),
+                assumes: vec![],
+            },
+        ];
+        let uses = match domain {
+            ShapeEntry::Runtime(field) => {
+                unit.shape_fields.push(ShapeField::Domain { rank: 1 });
+                vec![field]
+            }
+            ShapeEntry::Fixed(_) => vec![],
+        };
+        let array = array_need(domain.clone());
+        unit.storage = vec![
+            Storage::Input(array.clone()),
+            Storage::Input(need(4)),
+            Storage::Output(array.clone()),
+            Storage::Output(array),
+            Storage::Scratch(need(12)),
+            Storage::Output(need(8)),
+        ];
+        unit.stages.push(Stage {
+            entry: "start".into(),
+            writes: vec![CONTROL],
+            ..Stage::default()
+        });
+        for (source, bank) in [(ENTRY, FIRST), (FIRST, SECOND)] {
+            unit.stages.extend([
+                Stage {
+                    entry: "gate".into(),
+                    reads: vec![source, CONTROL],
+                    writes: vec![CONTROL],
+                    uses: uses.clone(),
+                    ..Stage::default()
+                },
+                Stage {
+                    entry: "fill".into(),
+                    reads: vec![source, Slot(1), CONTROL],
+                    writes: vec![bank],
+                    uses: uses.clone(),
+                    extent: Some(domain.clone()),
+                    ..Stage::default()
+                },
+                Stage {
+                    entry: "accept".into(),
+                    reads: vec![CONTROL],
+                    writes: vec![CONTROL],
+                    ..Stage::default()
+                },
+            ]);
+        }
+        unit.stages.push(Stage {
+            entry: "finish".into(),
+            reads: vec![CONTROL],
+            writes: vec![COMPLETE],
+            ..Stage::default()
+        });
+        let states = vec![ChunkState {
+            input: 0,
+            banks: ChunkBanks::Alternating([vec![FIRST], vec![SECOND]]),
+        }];
+        (
+            program,
+            Chunk {
+                unit,
+                completion: COMPLETE,
+                states,
+            },
+        )
+    }
+
+    fn two_array_chunk() -> (Program, Chunk) {
+        let (mut program, mut chunk) = array_chunk(ShapeEntry::Runtime(DOMAIN));
+        let kind = program.declared[0].kind;
+        program.declared[1].kind = kind;
+        program.updates[0].writes.push(Y);
+        let domain = ShapeEntry::Runtime(OTHER_DOMAIN);
+        let mut input = chunk.unit.inputs[0].clone();
+        input.node = Node::State(Y);
+        input.shape = vec![domain.clone()];
+        input.planes = slots(&[6]);
+        chunk.unit.inputs.push(input);
+        chunk.unit.shape_fields.push(ShapeField::Domain { rank: 1 });
+        let need = array_need(domain.clone());
+        chunk.unit.storage.extend([
+            Storage::Input(need.clone()),
+            Storage::Output(need.clone()),
+            Storage::Output(need),
+        ]);
+        for (index, source, bank) in [(6, 7, 8), (3, 6, 7)] {
+            chunk.unit.stages.insert(
+                index,
+                Stage {
+                    entry: "fill".into(),
+                    reads: slots(&[source, 1, 4]),
+                    writes: slots(&[bank]),
+                    uses: vec![OTHER_DOMAIN],
+                    extent: Some(domain.clone()),
+                    ..Stage::default()
+                },
+            );
+        }
+        chunk.states.push(ChunkState {
+            input: 2,
+            banks: ChunkBanks::Alternating([slots(&[7]), slots(&[8])]),
+        });
+        (program, chunk)
+    }
+
+    #[test]
+    fn array_banks_inherit_held_domains_and_share_compatible_entries() {
+        let (program, chunk) = two_array_chunk();
+        for target in [Target::Wasm, Target::Metal] {
+            let mut chunk = chunk.clone();
+            if target == Target::Metal {
+                for storage in &mut chunk.unit.storage {
+                    match storage {
+                        Storage::Input(need) | Storage::Output(need) | Storage::Scratch(need) => {
+                            need.memory = Memory::Device(0);
+                        }
+                        Storage::Alias(_) => unreachable!(),
+                    }
+                }
+            }
+            let checked = chunk.check(&program, request(2), target).unwrap();
+            let unit = checked.unit();
+            assert!(unit.unit().outputs.is_empty() && unit.unit().selected.is_empty());
+            assert_eq!(unit.governing(FIRST), [DOMAIN]);
+            assert_eq!(unit.governing(SECOND), [DOMAIN]);
+            assert_eq!(unit.governing(Slot(7)), [OTHER_DOMAIN]);
+            assert_eq!(unit.governing(Slot(8)), [OTHER_DOMAIN]);
+            assert_eq!(unit.producer(DOMAIN), Some(Producer::Input(0)));
+            assert_eq!(unit.producer(OTHER_DOMAIN), Some(Producer::Input(2)));
+            assert_eq!(checked.states()[0].banks.selected(0), None);
+            assert_eq!(checked.states()[0].banks.selected(1), Some(&[FIRST][..]));
+            assert_eq!(checked.states()[1].banks.selected(2), Some(&[Slot(8)][..]));
+            assert_eq!(
+                checked.complete(record(1, 1), Version(7)),
+                Ok(Completed {
+                    completed: 1,
+                    version: Version(8),
+                    stop: ChunkStop::Recovery { arm: 1 },
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_fixed_array_keeps_its_origin_and_needs_only_one_bank_for_one_attempt() {
+        let domain = ShapeEntry::Fixed(ShapeValue::Domain(vec![Axis {
+            origin: -17,
+            extent: 0,
+        }]));
+        let (program, mut chunk) = array_chunk(domain.clone());
+        chunk.unit.stages.drain(4..7);
+        let unsupported = chunk.clone().check(&program, request(2), Target::Wasm);
+        assert_eq!(
+            unsupported.unwrap_err(),
+            ChunkRefusal::Defect(ChunkDefect::Unwritten(SECOND))
+        );
+        let checked = chunk.check(&program, request(1), Target::Wasm).unwrap();
+        assert_eq!(checked.unit().unit().inputs[0].shape, [domain]);
+        assert_eq!(checked.states()[0].banks.selected(1), Some(&[FIRST][..]));
+    }
+
+    #[test]
+    fn a_chunk_refuses_undeclared_or_independently_produced_array_geometry() {
+        let (program, chunk) = two_array_chunk();
+        let check = |chunk: Chunk| chunk.check(&program, request(2), Target::Wasm).unwrap_err();
+        let mut missing = chunk.clone();
+        missing.unit.stages[1].uses = vec![OTHER_DOMAIN];
+        assert_eq!(
+            check(missing),
+            ChunkRefusal::Unit(Refusal::Defect(Defect::GoverningShapeUnused {
+                stage: 1,
+                field: DOMAIN,
+            }))
+        );
+        let mut wrong_extent = chunk.clone();
+        wrong_extent.unit.stages[2].uses.push(OTHER_DOMAIN);
+        wrong_extent.unit.stages[2].extent = Some(ShapeEntry::Runtime(OTHER_DOMAIN));
+        assert_eq!(
+            check(wrong_extent),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Stage(2))
+        );
+        let mut wrong_bank = chunk.clone();
+        wrong_bank.unit.storage[FIRST.0 as usize] =
+            Storage::Output(array_need(ShapeEntry::Runtime(OTHER_DOMAIN)));
+        assert_eq!(
+            check(wrong_bank),
+            ChunkRefusal::Defect(ChunkDefect::BankSlot {
+                state: 0,
+                slot: FIRST
+            })
+        );
+        let mut wrong_capacity = chunk.clone();
+        wrong_capacity.unit.storage[ENTRY.0 as usize] =
+            Storage::Input(array_need(ShapeEntry::Runtime(OTHER_DOMAIN)));
+        assert_eq!(
+            check(wrong_capacity),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Input(0))
+        );
+        let mut shaped_scratch = chunk.clone();
+        shaped_scratch.unit.storage[CONTROL.0 as usize] =
+            Storage::Scratch(array_need(ShapeEntry::Runtime(DOMAIN)));
+        assert_eq!(
+            check(shaped_scratch),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Shape)
+        );
+        let mut determined = chunk;
+        determined
+            .unit
+            .shape_fields
+            .push(ShapeField::Domain { rank: 1 });
+        determined.unit.stages[0].uses = vec![DOMAIN];
+        determined.unit.stages[0].determines = vec![ShapeRef(2)];
+        assert_eq!(
+            check(determined),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Stage(0))
+        );
+
+        let fixed =
+            |origin| ShapeEntry::Fixed(ShapeValue::Domain(vec![Axis { origin, extent: 5 }]));
+        let (program, mut moved) = array_chunk(fixed(-2));
+        moved.unit.stages[2].extent = Some(fixed(1));
+        assert_eq!(
+            moved.check(&program, request(2), Target::Wasm).unwrap_err(),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Stage(2))
+        );
+    }
+
+    #[test]
+    fn array_stages_keep_old_and_new_storage_separate() {
+        let (program, chunk) = array_chunk(ShapeEntry::Runtime(DOMAIN));
+        let check = |chunk: Chunk| chunk.check(&program, request(2), Target::Wasm).unwrap_err();
+        let mut in_place = chunk.clone();
+        in_place.unit.stages[5].writes = vec![FIRST];
+        assert_eq!(
+            check(in_place),
+            ChunkRefusal::Unit(Refusal::Defect(Defect::ReadsWhatItWrites {
+                stage: 5,
+                slot: FIRST,
+            }))
+        );
+        let mut overlap = chunk.clone();
+        overlap.states[0].banks = ChunkBanks::Alternating([vec![FIRST], vec![FIRST]]);
+        assert_eq!(
+            check(overlap),
+            ChunkRefusal::Defect(ChunkDefect::SharedSlot(FIRST))
+        );
+        let mut early = chunk.clone();
+        early.unit.stages[1].reads[0] = SECOND;
+        assert_eq!(
+            check(early),
+            ChunkRefusal::Defect(ChunkDefect::ReadBeforeWrite {
+                stage: 1,
+                slot: SECOND
+            })
+        );
+        let mut shaped_scalar = chunk;
+        shaped_scalar.unit.stages[2].writes.push(COMPLETE);
+        assert_eq!(
+            check(shaped_scalar),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Stage(2))
+        );
+    }
+
+    #[test]
+    fn repeated_entries_rename_slots_and_shapes_without_changing_frame_roles() {
+        let (program, chunk) = array_chunk(ShapeEntry::Runtime(DOMAIN));
+        let check = |chunk: Chunk| chunk.check(&program, request(2), Target::Wasm).unwrap_err();
+        let mut different_words = chunk.clone();
+        different_words.unit.storage[1] = Storage::Input(need(8));
+        different_words.unit.stages[5].reads.swap(1, 2);
+        assert_eq!(
+            check(different_words),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Entry(5))
+        );
+        let mut repeated_slot = chunk.clone();
+        repeated_slot.unit.storage.push(Storage::Scratch(need(12)));
+        repeated_slot.unit.stages[4].writes = slots(&[6]);
+        assert_eq!(
+            check(repeated_slot),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Entry(4))
+        );
+        let mut repeated_shape = chunk;
+        repeated_shape.unit.stages[5].uses = vec![DOMAIN, DOMAIN];
+        assert_eq!(
+            check(repeated_shape),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Entry(5))
+        );
+        let (program, mut unrelated_word) = two_array_chunk();
+        unrelated_word.unit.stages[2].uses.push(OTHER_DOMAIN);
+        unrelated_word.unit.stages[3].uses.push(DOMAIN);
+        unrelated_word.unit.stages[3].uses.swap(0, 1);
+        assert_eq!(
+            unrelated_word
+                .check(&program, request(2), Target::Wasm)
+                .unwrap_err(),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Entry(3))
+        );
+    }
+
+    #[test]
+    fn other_array_ranks_topologies_and_leaves_stay_unsupported() {
+        for (axes, fiber, scalar) in [
+            (vec![AxisKind::Periodic], Fiber::Int, Scalar::I32),
+            (vec![AxisKind::Closed; 2], Fiber::Int, Scalar::I32),
+            (vec![AxisKind::Closed], Fiber::Real, Scalar::F64),
+        ] {
+            let (mut program, mut chunk) = array_chunk(ShapeEntry::Runtime(DOMAIN));
+            chunk.unit.shape_fields[0] = ShapeField::Domain { rank: axes.len() };
+            let element = program.kinds.fiber(fiber);
+            let kind = program.kinds.define(Kind::Array { element, axes });
+            let leaf = chunk.unit.layouts.define(Layout::Scalar(scalar));
+            let layout = chunk.unit.layouts.define(Layout::Array(leaf));
+            program.declared[0].kind = kind;
+            chunk.unit.kinds = program.kinds.clone();
+            chunk.unit.inputs[0].kind = kind;
+            chunk.unit.inputs[0].layout = layout;
+            if scalar == Scalar::F64 {
+                let Storage::Input(need) = &mut chunk.unit.storage[ENTRY.0 as usize] else {
+                    unreachable!()
+                };
+                need.element_bytes = 8;
+            }
+            assert_eq!(
+                chunk.check(&program, request(2), Target::Wasm).unwrap_err(),
+                ChunkRefusal::Unsupported(ChunkUnsupported::Input(0))
+            );
+        }
     }
 }
 
