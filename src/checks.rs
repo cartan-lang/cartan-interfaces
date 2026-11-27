@@ -97,6 +97,9 @@ impl Chunk {
         let Some(update) = program.updates.iter().find(|u| u.id == request.update) else {
             return defect(D::Update);
         };
+        update
+            .check_decision(program)
+            .map_err(|decision| ChunkRefusal::Defect(D::Decision(decision)))?;
         if request.attempts == 0 || request.attempts > i32::MAX as u32 {
             return defect(D::Attempts);
         }
@@ -133,8 +136,15 @@ impl Chunk {
             {
                 return unsupported(ChunkUnsupported::Stage(index as u32));
             }
+            if described.stages[..index]
+                .iter()
+                .any(|earlier| earlier.entry == stage.entry)
+            {
+                return unsupported(ChunkUnsupported::Entry(index as u32));
+            }
         }
         let mut nodes = BTreeSet::new();
+        let mut planes: Vec<Slot> = Vec::new();
         for (index, port) in described.inputs.iter().enumerate() {
             let input = index as u32;
             if matches!(port.node, Node::Derived(_)) {
@@ -143,7 +153,30 @@ impl Chunk {
             if !nodes.insert(port.node) {
                 return defect(D::InputRepeated { input });
             }
-            if !scalar_port(described, port) {
+            let Some(declared) = program
+                .declared
+                .iter()
+                .find(|declared| declared.node == port.node)
+            else {
+                return defect(D::UndeclaredInput { input });
+            };
+            if !program
+                .kinds
+                .same(declared.kind, &described.kinds, port.kind)
+            {
+                return defect(D::InputKind { input });
+            }
+            for &plane in &port.planes {
+                if planes.contains(&plane) {
+                    return defect(D::SharedSlot(plane));
+                }
+                planes.push(plane);
+            }
+            let one_element = port.planes.iter().all(|&plane| {
+                matches!(described.storage.get(plane.0 as usize),
+                    Some(Storage::Input(need)) if need.capacity.0.is_empty())
+            });
+            if !one_element || !scalar_port(described, port) {
                 return unsupported(ChunkUnsupported::Input(input));
             }
         }
@@ -161,13 +194,6 @@ impl Chunk {
             else {
                 return defect(D::StateInput { state: state_index });
             };
-            let declared = program
-                .declared
-                .iter()
-                .find(|declared| declared.node == Node::State(*written));
-            if !declared.is_some_and(|d| program.kinds.same(d.kind, &described.kinds, port.kind)) {
-                return defect(D::StateKind { state: state_index });
-            }
             ports.push(port);
         }
         let alternating = |banks: &ChunkBanks| matches!(banks, ChunkBanks::Alternating(_));

@@ -444,6 +444,26 @@ mod chunks {
                 ChunkDefect::InputRepeated { input: 1 },
             ),
             (
+                |chunk| chunk.unit.inputs[2].node = Node::Param(ParamId(7)),
+                ChunkDefect::UndeclaredInput { input: 2 },
+            ),
+            (
+                // a read-only Param laid out as the Int the program does
+                // not declare it to be
+                |chunk| {
+                    let int = chunk.unit.inputs[0].kind;
+                    let layout = chunk.unit.inputs[0].layout;
+                    chunk.unit.inputs[2].kind = int;
+                    chunk.unit.inputs[2].layout = layout;
+                },
+                ChunkDefect::InputKind { input: 2 },
+            ),
+            (
+                // two inputs bound to one slot
+                |chunk| chunk.unit.inputs[1].planes = slots(&[0]),
+                ChunkDefect::SharedSlot(Slot(0)),
+            ),
+            (
                 |chunk| chunk.states.reverse(),
                 ChunkDefect::StateInput { state: 0 },
             ),
@@ -467,7 +487,7 @@ mod chunks {
                     let boolean = fiber(&mut chunk.unit.kinds, Fiber::Bool);
                     chunk.unit.inputs[1].kind = boolean;
                 },
-                ChunkDefect::StateKind { state: 1 },
+                ChunkDefect::InputKind { input: 1 },
             ),
             (
                 |chunk| chunk.states[0].banks = ChunkBanks::Final(Vec::new()),
@@ -534,6 +554,22 @@ mod chunks {
                 ChunkDefect::Completion,
             ),
             (|chunk| chunk.completion = Slot(0), ChunkDefect::Completion),
+            (
+                |chunk| {
+                    let mut loose = need(8);
+                    loose.align = 2;
+                    chunk.unit.storage[4] = Storage::Output(loose);
+                },
+                ChunkDefect::Completion,
+            ),
+            (
+                |chunk| {
+                    let mut two = need(8);
+                    two.capacity = Capacity(vec![ShapeEntry::Fixed(ShapeValue::Length(2))]);
+                    chunk.unit.storage[4] = Storage::Output(two);
+                },
+                ChunkDefect::Completion,
+            ),
             (|chunk| chunk.completion = Slot(3), ChunkDefect::Completion),
             (
                 |chunk| chunk.unit.stages[0].writes = slots(&[2, 4]),
@@ -553,6 +589,17 @@ mod chunks {
                 "case {index}"
             );
         }
+        // the update's decision must itself be well formed
+        let (mut program, _) = program(true);
+        if let Some(decision) = &mut program.updates[0].decision {
+            decision.arms[1].action = StepAction::Commit;
+        }
+        assert_eq!(
+            swap()
+                .check(&program, request(3), Target::Wasm)
+                .unwrap_err(),
+            ChunkRefusal::Defect(ChunkDefect::Decision(DecisionDefect::Arms))
+        );
         // the unit's own defects come first
         let mut chunk = swap();
         chunk.unit.stages[0].writes.push(Slot(0));
@@ -593,6 +640,28 @@ mod chunks {
             refused(wide, request(3)),
             ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
         );
+        // a scalar input is one element
+        let mut counted = swap();
+        let mut two = need(4);
+        two.capacity = Capacity(vec![ShapeEntry::Fixed(ShapeValue::Length(2))]);
+        counted.unit.storage[5] = Storage::Input(two);
+        assert_eq!(
+            refused(counted, request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
+        );
+        // a repeated entry would need its frames compared
+        let mut split = swap();
+        let mut second = split.unit.stages[0].clone();
+        split.unit.stages[0].writes = slots(&[2, 3]);
+        second.reads = slots(&[0, 1, 5]);
+        second.writes = slots(&[4]);
+        split.unit.stages.push(second);
+        assert_eq!(
+            refused(split.clone(), request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Entry(1))
+        );
+        split.unit.stages[1].entry = "finish".into();
+        assert!(split.check(&program, request(3), Target::Wasm).is_ok());
         let mut launched = swap();
         launched.unit.stages[0].extent = Some(ShapeEntry::Fixed(ShapeValue::Length(4)));
         launched.unit.stages[0].writes = slots(&[2, 3, 4]);

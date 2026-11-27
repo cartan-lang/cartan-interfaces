@@ -684,7 +684,7 @@ pub enum RecoveryAction {
 }
 
 /// Why a supplier's step decision cannot be used.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionDefect {
     Kind,
     Writes,
@@ -1921,18 +1921,21 @@ pub enum ChunkBanks {
 /// construction requires these checks.
 ///
 /// Beyond [`Checked`]:
-/// - The request names an update of the program, a bounded positive count
-///   and, where it has one, a scalar Bool predicate.
-/// - The unit has no ordinary results, its inputs are distinct States and
-///   Params, and each written State has its own input port, in write order,
-///   of the program's kind for that State.
+/// - The request names an update of the program whose decision passes
+///   [`Update::check_decision`], a bounded positive count and, where it has
+///   one, a scalar Bool predicate.
+/// - The unit has no ordinary results. Its inputs are distinct States and
+///   Params on distinct slots, each declared by the program with that kind.
+///   Each written State has its own input port, in write order.
 /// - Every bank has its input's plane count and storage requirements.
 /// - The completion record and every bank slot are distinct outputs that
 ///   some stage writes, and no other slot is a result.
 /// - The description fits the profile the contract supports so far:
 ///   - one owner: Linear memory for Wasm, `Device(0)` for Metal
 ///   - scalar Bool, Int and Real States and Params, laid out as I32 or F32
+///     in one element
 ///   - no shape value, stencil, extent or window
+///   - no two stages with one entry
 ///
 /// It does not establish that code performs what [`Chunk`] obliges it to.
 #[derive(Clone, Debug)]
@@ -1981,6 +1984,8 @@ pub struct Completed {
 pub enum ChunkDefect {
     /// The request names no update of the program.
     Update,
+    /// The update's decision fails [`Update::check_decision`].
+    Decision(DecisionDefect),
     /// The request allows no attempt, or more than a completion record
     /// counts.
     Attempts,
@@ -1992,11 +1997,13 @@ pub enum ChunkDefect {
     DerivedInput { input: u32 },
     /// Two inputs bind the same node.
     InputRepeated { input: u32 },
+    /// An input's State or Param is not declared by the program.
+    UndeclaredInput { input: u32 },
+    /// An input's kind is not the program's declared kind for its node.
+    InputKind { input: u32 },
     /// The written States do not correspond, in write order, to input ports
     /// of the update's written States.
     StateInput { state: u32 },
-    /// A written State's input kind is not the program's kind for it.
-    StateKind { state: u32 },
     /// Written States take different bank forms.
     BankForm,
     /// A bank does not have one slot per plane of its State's layout.
@@ -2007,8 +2014,8 @@ pub enum ChunkDefect {
     /// The completion slot is not an eight-byte output element aligned to
     /// at least four.
     Completion,
-    /// A slot has more than one role in the chunk, or a bank slot is an
-    /// input's.
+    /// A slot has more than one role in the chunk: two input planes, two
+    /// bank slots, or a bank slot and the completion record.
     SharedSlot(Slot),
     /// A result slot, output or alias, that is neither the completion
     /// record nor a bank slot.
@@ -2026,10 +2033,13 @@ pub enum ChunkUnsupported {
     /// A slot outside the target's one memory.
     Memory(Slot),
     /// An input that is not a scalar Bool, Int or Real laid out as I32 or
-    /// F32, or that has shape fields or assumptions.
+    /// F32 in one element, or that has shape fields or assumptions.
     Input(u32),
     /// A stage with an extent, a window or shape values.
     Stage(u32),
+    /// A stage whose entry an earlier stage also names. Repeated entries
+    /// would need their frames compared, which this profile does not do.
+    Entry(u32),
     /// Shape fields or stencils in the unit.
     Shape,
 }
