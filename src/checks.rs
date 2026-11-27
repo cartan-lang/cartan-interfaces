@@ -1453,6 +1453,29 @@ impl ShapeValue {
         }
     }
 
+    /// Logical thread counts along x, y and z for a numerical stage. The
+    /// last two domain axes map to x and y. The leading axes map to z as
+    /// one row-major ordinal. Empty domains require no launch. A length
+    /// uses x alone. Non-dispatch shapes and overflowing site counts
+    /// have no launch dimensions.
+    pub fn launch_dimensions(&self) -> Option<[u64; 3]> {
+        match self {
+            Self::Length(n) => Some([*n, 1, 1]),
+            Self::Domain(axes) => {
+                if axes.iter().any(|axis| axis.extent == 0) {
+                    return Some([0, 1, 1]);
+                }
+                let mut sizes = axes.iter().rev().map(|axis| axis.extent);
+                let x = sizes.next().unwrap_or(1);
+                let y = sizes.next().unwrap_or(1);
+                let z = sizes.try_fold(1u64, u64::checked_mul)?;
+                x.checked_mul(y)?.checked_mul(z)?;
+                Some([x, y, z])
+            }
+            Self::Presence(_) | Self::EncodedLength(_) => None,
+        }
+    }
+
     /// Whether this denotes Optional absence. An absent value has neither
     /// storage nor applicable inner shape values.
     pub fn is_absent(&self) -> bool {

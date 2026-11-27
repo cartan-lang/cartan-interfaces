@@ -4016,3 +4016,24 @@ mod host {
         assert!(unit.check().is_err());
     }
 }
+
+#[test]
+fn native_launch_dimensions_preserve_the_inner_axes_and_count_every_site() {
+    use crate::{Axis, ShapeValue};
+    let grid = |extents: &[u64]| {
+        ShapeValue::Domain(
+            extents
+                .iter()
+                .map(|&extent| Axis { origin: -2, extent })
+                .collect(),
+        )
+        .launch_dimensions()
+    };
+    assert_eq!(grid(&[2, 3, 5]), Some([5, 3, 2]));
+    assert_eq!(grid(&[2, 3, 5, 7, 11]), Some([11, 7, 30]));
+    assert_eq!(grid(&[u64::MAX, 2, 1, 0]), Some([0, 1, 1]));
+    assert_eq!(grid(&[u64::MAX, 2, 1, 1]), None);
+    assert_eq!(grid(&[1, 2, u64::MAX]), None);
+    assert_eq!(grid(&[]), Some([1, 1, 1]));
+    assert_eq!(ShapeValue::EncodedLength(3).launch_dimensions(), None);
+}

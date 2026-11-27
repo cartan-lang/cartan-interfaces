@@ -1501,7 +1501,7 @@ pub enum Code {
     /// A stage with an extent is dispatched over a grid with one thread for
     /// each site. A thread's position along the grid's first dimension is its
     /// site's offset from the origin on the last axis; the second dimension
-    /// is the axis before that, and the third the axis before that. A thread
+    /// is the axis before that, and the third is the row-major ordinal over all remaining leading axes. A thread
     /// whose position lies outside the extent does nothing, so a runtime may
     /// round the grid up. A stage with no extent is dispatched with one
     /// thread. How threads are grouped is the runtime's choice, and a kernel
@@ -1512,7 +1512,8 @@ pub enum Code {
     /// the runtime reads them once the stage has completed. Scalars are those
     /// Metal has, so no 64-bit Real is stored.
     ///
-    /// Gap: an extent of rank above three.
+    /// The physical grid uses the checked site counts from
+    /// [`ShapeValue::launch_dimensions`].
     ///
     /// Gap: a shape value determined on a device reaches a later stage on
     /// that device only through the host, which waits for it and writes it
@@ -1540,9 +1541,10 @@ pub enum Code {
     /// allocation of its own.
     ///
     /// A whole-stage entry visits a nonempty extent in full in one launch.
-    /// Whole-stage entries admit lengths and rank-one or rank-two domains.
-    /// The x dimension corresponds to a length or the last domain axis,
-    /// and y to the first axis of a rank-two domain. A window entry uses
+    /// Whole-stage entries admit lengths and positive-rank domains.
+    /// The logical grid follows [`ShapeValue::launch_dimensions`]: x is the
+    /// last axis, y the preceding axis, and z spans the remaining axes in
+    /// row-major order. A window entry uses
     /// only x and the local count as its grid-stride bound, regardless of
     /// logical rank. Each site executes exactly once. Different sites
     /// write disjoint bytes. Unused block and grid dimensions are one.
@@ -1574,7 +1576,7 @@ pub enum Code {
     /// that unit runs. Nothing is narrowed, and no other target is
     /// substituted.
     ///
-    /// Gap: higher ranks and bindings for regions outside the single arena.
+    /// Gap: bindings for regions outside the single arena.
     Cuda(String),
 }
 
