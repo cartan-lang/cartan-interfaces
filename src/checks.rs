@@ -1760,15 +1760,18 @@ impl Capacity {
 }
 
 impl Unit {
-    fn is_rank_one_domain(&self, shape: &ShapeEntry) -> bool {
-        let domain = ShapeField::Domain { rank: 1 };
+    fn domain_rank(&self, shape: &ShapeEntry) -> Option<usize> {
         match shape {
-            ShapeEntry::Fixed(value) => value.is(domain),
-            ShapeEntry::Runtime(field) => self.shape_fields.get(field.0 as usize) == Some(&domain),
+            ShapeEntry::Fixed(ShapeValue::Domain(axes)) => Some(axes.len()),
+            ShapeEntry::Runtime(field) => match self.shape_fields.get(field.0 as usize)? {
+                ShapeField::Domain { rank } => Some(*rank),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
-    /// The global domain of a checked rank-one Array port, optionally
+    /// The global domain of a bounded, positive-rank Array port, optionally
     /// enclosed in an Optional. Other structures cannot be stencil inputs.
     fn window_domain<'a>(&self, kind: KindRef, shape: &'a [ShapeEntry]) -> Option<&'a ShapeEntry> {
         let (kind, fields) = match self.kinds.get(kind)? {
@@ -1777,12 +1780,20 @@ impl Unit {
         };
         match (kind, fields) {
             (Kind::Array { axes, .. }, [domain])
-                if matches!(axes.as_slice(), [AxisKind::Closed | AxisKind::Periodic]) =>
+                if !axes.is_empty()
+                    && axes
+                        .iter()
+                        .all(|axis| matches!(axis, AxisKind::Closed | AxisKind::Periodic)) =>
             {
                 Some(domain)
             }
             _ => None,
         }
+    }
+
+    fn stencil_input_domain<'a>(&self, port: &'a InputPort) -> Option<&'a ShapeEntry> {
+        let domain = self.window_domain(port.kind, &port.shape)?;
+        (self.domain_rank(domain)? == 1 || matches!(port.node, Node::State(_))).then_some(domain)
     }
 
     fn check_stencil_read(
@@ -1791,6 +1802,7 @@ impl Unit {
         stage: &Stage,
         slot: Slot,
         stencil: StencilRef,
+        rank: usize,
         latest_writers: &[Option<&Stage>],
     ) -> Result<(), Defect> {
         let mismatch = Defect::StencilRead {
@@ -1810,7 +1822,7 @@ impl Unit {
                 if !port.planes.contains(&backing) {
                     return Err(mismatch);
                 }
-                let domain = self.window_domain(port.kind, &port.shape).ok_or(mismatch)?;
+                let domain = self.stencil_input_domain(port).ok_or(mismatch)?;
                 (need, domain, Some(port))
             }
             (StencilSource::Scratch { domain, .. }, Storage::Scratch(need)) => {
@@ -1830,6 +1842,9 @@ impl Unit {
             }
             _ => return Err(mismatch),
         };
+        if self.domain_rank(domain) != Some(rank) {
+            return Err(mismatch);
+        }
         if !need.capacity.matches_sites(domain, 1) {
             return Err(Defect::WindowCapacity { stage: index, slot });
         }
@@ -1859,19 +1874,23 @@ impl Unit {
         &self,
         index: u32,
         stage: &Stage,
-        window: &RankOneWindow,
+        window: &SlabWindow,
         latest_writers: &[Option<&Stage>],
     ) -> Result<(), Defect> {
         if stage.reads.len() != window.reads.len() || stage.writes.len() != window.writes.len() {
             return Err(Defect::WindowArity(index));
         }
         let extent = stage.extent.as_ref().ok_or(Defect::WindowExtent(index))?;
-        if !self.is_rank_one_domain(extent) || !stage.determines.is_empty() {
+        let rank = self
+            .domain_rank(extent)
+            .filter(|&rank| rank > 0)
+            .ok_or(Defect::WindowExtent(index))?;
+        if !stage.determines.is_empty() {
             return Err(Defect::WindowExtent(index));
         }
         for (&slot, &stencil) in stage.reads.iter().zip(&window.reads) {
             if let Some(stencil) = stencil {
-                self.check_stencil_read(index, stage, slot, stencil, latest_writers)?;
+                self.check_stencil_read(index, stage, slot, stencil, rank, latest_writers)?;
             }
         }
         let mut seen = HashMap::new();
@@ -1899,7 +1918,11 @@ impl Unit {
                 .filter(|port| port.planes.contains(&slot))
             {
                 let domain = self.window_domain(port.kind, &port.shape).ok_or(defect)?;
-                if elements.get() != 1 || !need.capacity.matches_sites(domain, 1) {
+                if elements.get() != 1
+                    || self.domain_rank(domain) != Some(rank)
+                    || (rank > 1 && domain != extent)
+                    || !need.capacity.matches_sites(domain, 1)
+                {
                     return Err(defect);
                 }
             }
@@ -2093,9 +2116,9 @@ impl Unit {
                 StencilSource::Input(input) => self
                     .inputs
                     .get(*input as usize)
-                    .is_some_and(|port| self.window_domain(port.kind, &port.shape).is_some()),
+                    .is_some_and(|port| self.stencil_input_domain(port).is_some()),
                 StencilSource::Scratch { domain, axis } => {
-                    *axis == AxisKind::Closed && self.is_rank_one_domain(domain)
+                    *axis == AxisKind::Closed && self.domain_rank(domain) == Some(1)
                 }
             };
             if stencil.min_offset > stencil.max_offset

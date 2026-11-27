@@ -2761,7 +2761,7 @@ mod unit {
             stages: vec![Stage {
                 reads: vec![Slot(0)],
                 extent: Some(at(0)),
-                window: Some(RankOneWindow {
+                window: Some(SlabWindow {
                     reads: vec![Some(StencilRef(0))],
                     writes: vec![by_site(1)],
                 }),
@@ -2769,6 +2769,271 @@ mod unit {
             }],
             ..tables.unit()
         }
+    }
+
+    fn state_slab_unit(axes: Vec<AxisKind>, fixed: Option<Vec<Axis>>) -> Unit {
+        let mut unit = window_unit();
+        let rank = axes.len();
+        let element = unit.kinds.fiber(Fiber::Real);
+        let array = unit.kinds.define(Kind::Array { element, axes });
+        unit.inputs[0].node = Node::State(StateId(0));
+        unit.inputs[0].kind = array;
+        unit.outputs[0].kind = array;
+        unit.shape_fields[0] = ShapeField::Domain { rank };
+        if let Some(axes) = fixed {
+            let domain = ShapeEntry::Fixed(ShapeValue::Domain(axes));
+            unit.inputs[0].shape = vec![domain.clone()];
+            unit.outputs[0].shape = vec![domain.clone()];
+            unit.storage[0] = Storage::Input(need(8, vec![domain.clone()]));
+            unit.storage[1] = Storage::Output(need(8, vec![domain.clone()]));
+            unit.shape_fields.clear();
+            unit.stages[0].uses.clear();
+            unit.stages[0].extent = Some(domain);
+        }
+        unit
+    }
+
+    #[test]
+    fn dense_state_slabs_keep_the_global_domain_and_the_flat_frame_suffix() {
+        let shifted = [
+            Axis {
+                origin: -4,
+                extent: 5,
+            },
+            Axis {
+                origin: 5,
+                extent: 3,
+            },
+            Axis {
+                origin: -7,
+                extent: 4,
+            },
+        ];
+        let forms = [AxisKind::Closed, AxisKind::Periodic, AxisKind::Closed];
+        for rank in 1..=3 {
+            let axes = shifted[..rank].to_vec();
+            let mut empty = axes.clone();
+            empty[rank - 1].extent = 0;
+            for geometry in [None, Some(axes.clone()), Some(empty)] {
+                let dynamic = geometry.is_none();
+                let mut unit = state_slab_unit(forms[..rank].to_vec(), geometry);
+                unit.stencils[0].min_offset = -2;
+                unit.stencils[0].valid_coordinates = Some(CoordinateBounds { min: -4, max: 0 });
+                let checked = unit.check().unwrap();
+                let unit = checked.unit();
+                let first = if dynamic { 2 + 2 * rank as u32 } else { 2 };
+                let frame = unit.stages[0].frame(&unit.shape_fields);
+                assert_eq!(frame.slots, [Slot(0), Slot(1)]);
+                assert_eq!(frame.words, first + 3);
+                assert_eq!(
+                    frame.window,
+                    Some(WindowFrame {
+                        first,
+                        count: first + 1,
+                        starts: vec![(StencilRef(0), first + 2)],
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn published_slab_writes_require_exact_domains() {
+        let forms = vec![AxisKind::Periodic; 2];
+        let row = Axis {
+            origin: -3,
+            extent: 7,
+        };
+        let column = Axis {
+            origin: 5,
+            extent: 5,
+        };
+        let unit = state_slab_unit(forms.clone(), Some(vec![row, column]));
+        let wrong = Some(Defect::WindowCapacity {
+            stage: 0,
+            slot: Slot(1),
+        });
+        for axes in [
+            vec![column, row],
+            vec![
+                row,
+                Axis {
+                    origin: 6,
+                    ..column
+                },
+            ],
+        ] {
+            let mut changed = unit.clone();
+            changed.stages[0].extent = Some(ShapeEntry::Fixed(ShapeValue::Domain(axes)));
+            assert_eq!(changed.check().defect(), wrong);
+        }
+
+        let mut dynamic = state_slab_unit(forms, None);
+        dynamic.shape_fields.push(ShapeField::Domain { rank: 2 });
+        dynamic.stages.insert(0, stage(&[], &[], &[1]));
+        dynamic.stages[1].extent = Some(at(1));
+        dynamic.stages[1].uses.push(ShapeRef(1));
+        dynamic.storage[1] = Storage::Output(need(8, vec![at(1)]));
+        assert_eq!(
+            dynamic.check().defect(),
+            Some(Defect::WindowCapacity {
+                stage: 1,
+                slot: Slot(1)
+            })
+        );
+
+        let mut repeated = unit.clone();
+        repeated.stages[0].writes.push(Slot(1));
+        repeated.stages[0]
+            .window
+            .as_mut()
+            .unwrap()
+            .writes
+            .push(WriteOwnership::Whole);
+        assert_eq!(
+            repeated.check().defect(),
+            Some(Defect::WindowWriteConflict {
+                stage: 0,
+                slot: Slot(1)
+            })
+        );
+        let mut oversized = unit;
+        oversized.stages[0].window.as_mut().unwrap().writes[0] = by_site(2);
+        assert_eq!(oversized.check().defect(), wrong);
+    }
+
+    #[test]
+    fn higher_rank_compact_reads_require_a_same_rank_state_source() {
+        let axis = Axis {
+            origin: -2,
+            extent: 4,
+        };
+        let unit = state_slab_unit(
+            vec![AxisKind::Periodic, AxisKind::Closed],
+            Some(vec![
+                axis,
+                Axis {
+                    origin: 5,
+                    extent: 3,
+                },
+            ]),
+        );
+        let invalid = Some(Defect::InvalidStencil(StencilRef(0)));
+        for node in [Node::Derived(DerivedId(7)), Node::Param(ParamId(0))] {
+            let mut source = unit.clone();
+            source.inputs[0].node = node;
+            assert_eq!(source.clone().check().defect(), invalid);
+            source.stencils.clear();
+            source.stages[0].window.as_mut().unwrap().reads[0] = None;
+            source
+                .check()
+                .expect("a complete read carries no compact State proof");
+        }
+
+        let mut mismatched = unit.clone();
+        let element = mismatched.kinds.fiber(Fiber::Real);
+        mismatched.inputs[0].kind = mismatched.kinds.define(Kind::Array {
+            element,
+            axes: vec![AxisKind::Closed],
+        });
+        let domain = ShapeEntry::Fixed(ShapeValue::Domain(vec![Axis { extent: 12, ..axis }]));
+        mismatched.inputs[0].shape[0] = domain.clone();
+        mismatched.storage[0] = Storage::Input(need(8, vec![domain.clone()]));
+        assert_eq!(
+            mismatched.check().defect(),
+            Some(Defect::StencilRead {
+                stage: 0,
+                slot: Slot(0),
+                stencil: StencilRef(0)
+            })
+        );
+
+        let mut reverse = unit.clone();
+        reverse.outputs[0].kind = reverse.kinds.define(Kind::Array {
+            element,
+            axes: vec![AxisKind::Closed],
+        });
+        reverse.outputs[0].shape[0] = domain.clone();
+        reverse.stages[0].extent = Some(domain.clone());
+        reverse.storage[1] = Storage::Output(need(8, vec![domain]));
+        assert_eq!(
+            reverse.check().defect(),
+            Some(Defect::StencilRead {
+                stage: 0,
+                slot: Slot(0),
+                stencil: StencilRef(0),
+            })
+        );
+
+        let mut alias = unit.clone();
+        alias.storage.push(Storage::Alias(Slot(0)));
+        alias.stages[0].reads[0] = Slot(2);
+        alias
+            .check()
+            .expect("an alias still reads the checked State plane");
+
+        let mut shifted_input = unit;
+        let domain = ShapeEntry::Fixed(ShapeValue::Domain(vec![
+            axis,
+            Axis {
+                origin: 6,
+                extent: 3,
+            },
+        ]));
+        shifted_input.inputs[0].shape[0] = domain.clone();
+        shifted_input.storage[0] = Storage::Input(need(8, vec![domain]));
+        shifted_input
+            .check()
+            .expect("the binder can supply a complete input");
+    }
+
+    #[test]
+    fn an_optional_state_slab_consumes_its_presence_before_reading() {
+        let mut unit = state_slab_unit(vec![AxisKind::Closed, AxisKind::Periodic], None);
+        unit.inputs[0].kind = unit.kinds.define(Kind::Optional(unit.inputs[0].kind));
+        unit.inputs[0].layout = unit.layouts.define(Layout::Optional(unit.inputs[0].layout));
+        unit.inputs[0].shape.insert(0, at(1));
+        unit.shape_fields.push(ShapeField::Presence);
+        assert_eq!(
+            unit.clone().check().defect(),
+            Some(Defect::GoverningShapeUnused {
+                stage: 0,
+                field: ShapeRef(1)
+            })
+        );
+        unit.stages[0].uses.push(ShapeRef(1));
+        unit.check().unwrap();
+    }
+
+    #[test]
+    fn slabs_reject_open_compact_axes_empty_rank_and_reversed_certificates() {
+        let unit = state_slab_unit(vec![AxisKind::Periodic, AxisKind::Closed], None);
+        let invalid = Some(Defect::InvalidStencil(StencilRef(0)));
+        let mut open = unit.clone();
+        let element = open.kinds.fiber(Fiber::Real);
+        open.inputs[0].kind = open.kinds.define(Kind::Array {
+            element,
+            axes: vec![AxisKind::Periodic, AxisKind::Open],
+        });
+        assert_eq!(open.check().defect(), invalid);
+
+        let mut scratch = unit.clone();
+        scratch.stencils[0].source = StencilSource::Scratch {
+            domain: at(0),
+            axis: AxisKind::Closed,
+        };
+        assert_eq!(scratch.check().defect(), invalid);
+
+        let mut reversed_bounds = unit.clone();
+        reversed_bounds.stencils[0].valid_coordinates = Some(CoordinateBounds { min: -2, max: -3 });
+        assert_eq!(reversed_bounds.check().defect(), invalid);
+        let mut reversed_offsets = unit.clone();
+        reversed_offsets.stencils[0].min_offset = 2;
+        assert_eq!(reversed_offsets.check().defect(), invalid);
+
+        let mut zero_rank = unit;
+        zero_rank.stages[0].extent = Some(ShapeEntry::Fixed(ShapeValue::Domain(vec![])));
+        assert_eq!(zero_rank.check().defect(), Some(Defect::WindowExtent(0)));
     }
 
     #[test]
@@ -2873,7 +3138,7 @@ mod unit {
             ..stage(&[], &[0], &[])
         });
         unit.clone().check().expect("the legacy prefix fits");
-        unit.stages[1].window = Some(RankOneWindow {
+        unit.stages[1].window = Some(SlabWindow {
             reads: vec![],
             writes: vec![],
         });
@@ -2937,23 +3202,16 @@ mod unit {
             Defect::WindowExtent(0),
         );
 
-        for axes in [
-            vec![AxisKind::Open],
-            vec![AxisKind::Closed, AxisKind::Periodic],
-        ] {
-            let mut unit = window_unit();
-            let element = unit.kinds.fiber(Fiber::Real);
-            let rank = axes.len();
-            unit.inputs[0].kind = unit.kinds.define(Kind::Array { element, axes });
-            unit.inputs[0].shape = vec![ShapeEntry::Fixed(ShapeValue::Domain(vec![
-                Axis {
-                    origin: 0,
-                    extent: 4
-                };
-                rank
-            ]))];
-            assert_eq!(unit.check().defect(), Some(Defect::InvalidStencil(stencil)));
-        }
+        refused(
+            |u| {
+                let element = u.kinds.fiber(Fiber::Real);
+                u.inputs[0].kind = u.kinds.define(Kind::Array {
+                    element,
+                    axes: vec![AxisKind::Open],
+                });
+            },
+            Defect::InvalidStencil(stencil),
+        );
         refused(
             |u| {
                 let real = u.kinds.fiber(Fiber::Real);
@@ -3012,7 +3270,7 @@ mod unit {
                 Stage {
                     entry: "produce".into(),
                     extent: Some(source),
-                    window: Some(RankOneWindow {
+                    window: Some(SlabWindow {
                         reads: vec![],
                         writes: vec![by_site(1), by_site(1)],
                     }),
@@ -3022,7 +3280,7 @@ mod unit {
                     entry: "consume".into(),
                     reads: vec![Slot(0), Slot(1)],
                     extent: Some(output),
-                    window: Some(RankOneWindow {
+                    window: Some(SlabWindow {
                         reads: vec![Some(StencilRef(0)); 2],
                         writes: vec![by_site(1)],
                     }),
