@@ -54,14 +54,22 @@ impl Kinds {
         }
     }
 
-    /// The kind's immediate constituent kind references.
+    /// The kind's immediate constituent kind references: a Sum's payloads in
+    /// declared order, skipping variants without one.
     fn children(kind: &Kind) -> Vec<KindRef> {
         match kind {
             Kind::Optional(inner) => vec![*inner],
             Kind::Struct(members) => members.iter().map(|(_, kind)| *kind).collect(),
             Kind::Tuple(positions) => positions.clone(),
+            Kind::Sum(variants) => variants.iter().filter_map(|(_, kind)| *kind).collect(),
             Kind::String | Kind::Range(_) | Kind::Fiber(_) | Kind::Array { .. } => Vec::new(),
         }
+    }
+
+    /// Whether a Sum's roster has at least two variants, none named twice.
+    fn roster<T>(variants: &[(String, T)]) -> bool {
+        let mut names = HashSet::new();
+        variants.len() >= 2 && variants.iter().all(|(name, _)| names.insert(name))
     }
 
     /// Validate the tables. Each checked table contains unique definitions,
@@ -77,10 +85,7 @@ impl Kinds {
             }
             let malformed = match fiber {
                 Fiber::Vector { count, .. } => *count == 0,
-                Fiber::Sum(variants) => {
-                    let mut names = HashSet::new();
-                    variants.len() < 2 || !variants.iter().all(|(name, _)| names.insert(name))
-                }
+                Fiber::Sum(variants) => !Self::roster(variants),
                 _ => false,
             };
             if malformed {
@@ -111,6 +116,11 @@ impl Kinds {
             if let Kind::Optional(inner) = kind {
                 if matches!(self.kinds[inner.0 as usize], Kind::Optional(_)) {
                     return Err(KindDefect::NestedOptional { at });
+                }
+            }
+            if let Kind::Sum(variants) = kind {
+                if !Self::roster(variants) {
+                    return Err(KindDefect::MalformedKind { at });
                 }
             }
             if !seen.insert(kind) {
@@ -163,12 +173,17 @@ impl Kinds {
         let fibers = self.fiber_scalars();
         let mut counts: Vec<Option<u64>> = Vec::with_capacity(self.kinds.len());
         for kind in &self.kinds {
+            let members = |counts: &Vec<Option<u64>>| {
+                Self::children(kind)
+                    .iter()
+                    .try_fold(0u64, |sum, kind| sum.checked_add(counts[kind.0 as usize]?))
+            };
             let count = match kind {
                 Kind::Range(form) => Some(u64::from(form.endpoint_count())),
                 Kind::Fiber(fiber) | Kind::Array { element: fiber, .. } => fibers[fiber.0 as usize],
-                _ => Self::children(kind)
-                    .iter()
-                    .try_fold(0u64, |sum, kind| sum.checked_add(counts[kind.0 as usize]?)),
+                // the tag, then every payload
+                Kind::Sum(_) => members(&counts).and_then(|payloads| payloads.checked_add(1)),
+                _ => members(&counts),
             };
             counts.push(count);
         }
@@ -189,7 +204,7 @@ impl Kinds {
                 Kind::Fiber(_) | Kind::Range(_) => Some(0),
                 Kind::String | Kind::Array { .. } => Some(1),
                 Kind::Optional(_) => members(&counts).and_then(|inner| inner.checked_add(1)),
-                Kind::Struct(_) | Kind::Tuple(_) => members(&counts),
+                Kind::Struct(_) | Kind::Tuple(_) | Kind::Sum(_) => members(&counts),
             };
             counts.push(count);
         }
@@ -197,7 +212,8 @@ impl Kinds {
     }
 
     /// Shape fields in port order: Optional presence before its inner fields,
-    /// an Array domain, and Struct or Tuple member fields in order.
+    /// an Array domain, and Struct or Tuple member fields or Sum payload
+    /// fields in order. A Sum's tag has none.
     ///
     /// Repeated kinds expand to their full field sequence. Check
     /// `shape_field_counts` before expansion. Constituents without shape
@@ -225,7 +241,7 @@ impl Kinds {
                 fields.push(ShapeField::Presence);
                 self.push_shape_fields(*inner, counts, fields);
             }
-            Some(kind @ (Kind::Struct(_) | Kind::Tuple(_))) => {
+            Some(kind @ (Kind::Struct(_) | Kind::Tuple(_) | Kind::Sum(_))) => {
                 for member in Self::children(kind) {
                     self.push_shape_fields(member, counts, fields);
                 }
@@ -270,6 +286,7 @@ impl Kinds {
             ) => axes == theirs && self.same_fiber(*a, other, *b, known),
             (Kind::Optional(_), Kind::Optional(_)) | (Kind::Tuple(_), Kind::Tuple(_)) => true,
             (Kind::Struct(a), Kind::Struct(b)) => names(a) == names(b),
+            (Kind::Sum(a), Kind::Sum(b)) => head(a) == head(b),
             _ => false,
         };
         let (a, b) = (Self::children(mine), Self::children(yours));
@@ -300,15 +317,7 @@ impl Kinds {
                 .iter()
                 .map(|(name, _)| name)
                 .eq(b.iter().map(|(name, _)| name)),
-            (Fiber::Sum(a), Fiber::Sum(b)) => {
-                let head = |variants: &[(String, Option<FiberRef>)]| -> Vec<(String, bool)> {
-                    let entry = |(name, payload): &(String, Option<FiberRef>)| {
-                        (name.clone(), payload.is_some())
-                    };
-                    variants.iter().map(entry).collect()
-                };
-                head(a) == head(b)
-            }
+            (Fiber::Sum(a), Fiber::Sum(b)) => head(a) == head(b),
             (plain, theirs) => plain == theirs,
         };
         let (a, b) = (Self::parts(mine), Self::parts(yours));
@@ -320,6 +329,15 @@ impl Kinds {
         known.fibers.insert((fiber, theirs), answer);
         answer
     }
+}
+
+/// A Sum's roster without its payloads' identities: each variant's name and
+/// whether it has a payload, which the comparison of payloads then follows.
+fn head<T>(variants: &[(String, Option<T>)]) -> Vec<(&str, bool)> {
+    variants
+        .iter()
+        .map(|(name, payload)| (name.as_str(), payload.is_some()))
+        .collect()
 }
 
 /// Pairs already compared by `Kinds::same`.
@@ -378,6 +396,16 @@ impl Kinds {
                     positions.iter().map(|kind| self.notation(*kind)).collect();
                 format!("[{}]", positions.join(", "))
             }
+            Some(Kind::Sum(variants)) => {
+                let variants: Vec<String> = variants
+                    .iter()
+                    .map(|(name, payload)| match payload {
+                        Some(kind) => format!("{name}: {}", self.notation(*kind)),
+                        None => name.clone(),
+                    })
+                    .collect();
+                format!("{{{}}}", variants.join(" | "))
+            }
             None => "?".to_string(),
         }
     }
@@ -413,11 +441,11 @@ impl Kinds {
                 let variants: Vec<String> = variants
                     .iter()
                     .map(|(name, payload)| match payload {
-                        Some(fiber) => format!("{name}({})", self.fiber_notation(*fiber)),
+                        Some(fiber) => format!("{name}: {}", self.fiber_notation(*fiber)),
                         None => name.clone(),
                     })
                     .collect();
-                variants.join(" | ")
+                format!("({})", variants.join(" | "))
             }
             None => "?".to_string(),
         }
@@ -762,6 +790,13 @@ impl Representation {
                         .map(Representation::Kind)
                         .collect(),
                 ),
+                // An Int tag, then every variant's payload in declared order,
+                // as for a Sum fiber.
+                Some(sum @ Kind::Sum(_)) => {
+                    let tag = std::iter::once(Representation::Scalar(Primitive::Int));
+                    let payloads = Kinds::children(sum).into_iter().map(Representation::Kind);
+                    RepresentationForm::Each(tag.chain(payloads).collect())
+                }
                 None => RepresentationForm::Unknown,
             },
         }

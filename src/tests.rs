@@ -176,6 +176,152 @@ mod kind {
         assert_eq!(counts[facing.0 as usize], None);
         assert_eq!(counts[pose.0 as usize], None);
     }
+
+    /// The Sum of an Int payload or a unit variant, as a Sum fiber and as a
+    /// braced Sum, in one table.
+    fn both_sums(kinds: &mut Kinds) -> (KindRef, KindRef) {
+        let int = kinds.fiber(Fiber::Int);
+        let fiber = kinds.fiber(Fiber::Sum(vec![
+            ("ok".to_string(), Some(int)),
+            ("retry".to_string(), None),
+        ]));
+        let fiber = kinds.define(Kind::Fiber(fiber));
+        let payload = kinds.define(Kind::Fiber(int));
+        let braced = kinds.define(Kind::Sum(vec![
+            ("ok".to_string(), Some(payload)),
+            ("retry".to_string(), None),
+        ]));
+        (fiber, braced)
+    }
+
+    #[test]
+    fn a_braced_sum_is_not_a_sum_fiber_even_when_every_payload_is_one() {
+        let mut kinds = Kinds::default();
+        let (fiber, braced) = both_sums(&mut kinds);
+        assert_eq!(kinds.check(), Ok(()));
+        assert_ne!(fiber, braced);
+        assert!(!kinds.same(fiber, &kinds, braced));
+        // Each is written as a document writes it.
+        assert_eq!(kinds.notation(fiber), "(ok: Int | retry)");
+        assert_eq!(kinds.notation(braced), "{ok: Int | retry}");
+        // Both hold a tag and one Int, and neither has a shape field.
+        let counts = kinds.scalar_counts();
+        assert_eq!(counts[fiber.0 as usize], Some(2));
+        assert_eq!(counts[braced.0 as usize], Some(2));
+        assert_eq!(kinds.shape_fields(braced), []);
+        // A braced Sum is stated once, and found again in another table
+        // wherever it stands there.
+        let mut other = Kinds::default();
+        let real = other.fiber(Fiber::Real);
+        other.define(Kind::Fiber(real));
+        let (_, again) = both_sums(&mut other);
+        assert_ne!(again, braced);
+        assert!(kinds.same(braced, &other, again));
+        // A roster differing in a name or a payload is another Sum.
+        let int = kinds.define(Kind::Fiber(FiberRef(0)));
+        for variants in [
+            vec![("ok", Some(int)), ("again", None)],
+            vec![("ok", None), ("retry", None)],
+            vec![("retry", None), ("ok", Some(int))],
+        ] {
+            let mut other = Kinds::default();
+            let int = other.fiber(Fiber::Int);
+            let int = other.define(Kind::Fiber(int));
+            let variants = variants
+                .into_iter()
+                .map(|(name, payload)| (name.to_string(), payload.map(|_| int)))
+                .collect();
+            let differs = other.define(Kind::Sum(variants));
+            assert_eq!(other.check(), Ok(()));
+            assert!(!kinds.same(braced, &other, differs));
+        }
+    }
+
+    #[test]
+    fn a_braced_sum_holds_any_kind_and_keeps_each_payloads_shape_in_order() {
+        let mut kinds = Kinds::default();
+        let real = kinds.fiber(Fiber::Real);
+        let cells = kinds.define(Kind::Array {
+            element: real,
+            axes: vec![AxisKind::Closed],
+        });
+        let text = kinds.define(Kind::String);
+        let scalar = kinds.define(Kind::Fiber(real));
+        let maybe = kinds.define(Kind::Optional(scalar));
+        let report = kinds.define(Kind::Struct(named(&[("why", text), ("cells", cells)])));
+        let trial = kinds.define(Kind::Sum(vec![
+            ("success".to_string(), Some(cells)),
+            ("retry".to_string(), None),
+            ("failed".to_string(), Some(report)),
+            ("partial".to_string(), Some(maybe)),
+        ]));
+        // A Sum may be a payload and a member, never an Array element.
+        let nested = kinds.define(Kind::Sum(vec![
+            ("trial".to_string(), Some(trial)),
+            ("skipped".to_string(), None),
+        ]));
+        let held = kinds.define(Kind::Struct(named(&[
+            ("outcome", nested),
+            ("cells", cells),
+        ])));
+        assert_eq!(kinds.check(), Ok(()));
+        // Every payload's shape fields in declared order; the tag has none.
+        assert_eq!(
+            kinds.shape_fields(trial),
+            [
+                ShapeField::Domain { rank: 1 },
+                ShapeField::EncodedLength,
+                ShapeField::Domain { rank: 1 },
+                ShapeField::Presence,
+            ]
+        );
+        assert_eq!(kinds.shape_fields(held).len(), 5);
+        assert_eq!(kinds.shape_field_counts()[held.0 as usize], Some(5));
+        assert_eq!(
+            kinds.notation(held),
+            "{outcome: {trial: {success: Array<Real, 1> | retry | \
+             failed: {why: String, cells: Array<Real, 1>} | partial: Real|None} \
+             | skipped}, cells: Array<Real, 1>}"
+        );
+    }
+
+    #[test]
+    fn a_braced_sum_needs_two_distinct_variants_and_earlier_payloads() {
+        let kinds = |kinds: Vec<Kind>| {
+            let fibers = vec![Fiber::Int];
+            Kinds { fibers, kinds }.check()
+        };
+        let int = Kind::Fiber(FiberRef(0));
+        let sum = |variants: &[(&str, Option<u32>)]| {
+            Kind::Sum(
+                variants
+                    .iter()
+                    .map(|(name, payload)| (name.to_string(), payload.map(KindRef)))
+                    .collect(),
+            )
+        };
+        let malformed = Err(KindDefect::MalformedKind { at: KindRef(1) });
+        assert_eq!(
+            kinds(vec![int.clone(), sum(&[("only", Some(0))])]),
+            malformed
+        );
+        let twice = sum(&[("same", Some(0)), ("same", None)]);
+        assert_eq!(kinds(vec![int.clone(), twice]), malformed);
+        // A payload refers to an earlier kind.
+        let later = sum(&[("ok", Some(1)), ("retry", None)]);
+        let defect = KindDefect::NotYetStated {
+            at: KindRef(1),
+            names: KindRef(1),
+        };
+        assert_eq!(kinds(vec![int.clone(), later]), Err(defect));
+        // A braced Sum is stated once.
+        let ok = sum(&[("ok", Some(0)), ("retry", None)]);
+        let defect = KindDefect::StatedTwice {
+            first: KindRef(1),
+            again: KindRef(2),
+        };
+        assert_eq!(kinds(vec![int, ok.clone(), ok]), Err(defect));
+    }
 }
 
 mod layout {
@@ -478,6 +624,67 @@ mod layout {
                 Representation::Fiber(real),
             ])
         );
+    }
+
+    /// A braced Sum of an Array of Reals or a unit variant.
+    fn trial() -> (Kinds, KindRef) {
+        let mut kinds = Kinds::default();
+        let real = kinds.fiber(Fiber::Real);
+        let cells = kinds.define(Kind::Array {
+            element: real,
+            axes: vec![AxisKind::Closed],
+        });
+        let trial = kinds.define(Kind::Sum(vec![
+            ("success".to_string(), Some(cells)),
+            ("retry".to_string(), None),
+        ]));
+        (kinds, trial)
+    }
+
+    #[test]
+    fn a_braced_sum_is_laid_out_as_a_tag_then_each_payload_in_its_own_planes() {
+        let (kinds, trial) = trial();
+        let mut layouts = Layouts::default();
+        let tag = layouts.define(Layout::Scalar(Scalar::I32));
+        let real = layouts.define(Layout::Scalar(Scalar::F64));
+        let cells = layouts.define(Layout::Array(real));
+        // The tag in plane 0, the Array in plane 1 with its own domain.
+        let sum = layouts.define(Layout::Group(vec![part(tag, 0, 0), part(cells, 1, 0)]));
+        let measures = layouts.measure(2).unwrap();
+        assert!(layouts.fits(sum, &kinds, trial));
+        assert_eq!(measures.planes[sum.0 as usize], 2);
+        assert_eq!(measures.facts[sum.0 as usize], 1);
+        assert_eq!(kinds.shape_fields(trial), [ShapeField::Domain { rank: 1 }]);
+
+        // A tag that is not an Int, a missing tag and a missing payload are
+        // all refused.
+        let wide = layouts.define(Layout::Scalar(Scalar::F32));
+        let real_tag = layouts.define(Layout::Group(vec![part(wide, 0, 0), part(cells, 1, 0)]));
+        let untagged = layouts.define(Layout::Group(vec![part(cells, 1, 0)]));
+        let bare = layouts.define(Layout::Group(vec![part(tag, 0, 0)]));
+        let extra = layouts.define(Layout::Group(vec![
+            part(tag, 0, 0),
+            part(cells, 1, 0),
+            part(cells, 2, 0),
+        ]));
+        layouts.measure(3).unwrap();
+        for wrong in [real_tag, untagged, bare, extra] {
+            assert!(!layouts.fits(wrong, &kinds, trial));
+        }
+        // The layout of a Sum fiber with the same roster does not fit: its
+        // payload is a fiber, not an Array.
+        let mut fiber = Kinds::default();
+        let payload = fiber.fiber(Fiber::Real);
+        let sum_fiber = fiber.fiber(Fiber::Sum(vec![
+            ("success".to_string(), Some(payload)),
+            ("retry".to_string(), None),
+        ]));
+        let sum_fiber = fiber.define(Kind::Fiber(sum_fiber));
+        let flat = layouts.define(Layout::Group(vec![part(tag, 0, 0), part(real, 0, 8)]));
+        layouts.measure(3).unwrap();
+        assert!(layouts.fits(flat, &fiber, sum_fiber));
+        assert!(!layouts.fits(flat, &kinds, trial));
+        assert!(!layouts.fits(sum, &fiber, sum_fiber));
     }
 }
 
@@ -1947,6 +2154,59 @@ mod unit {
         let shapes = [(ShapeRef(0), 2), (ShapeRef(1), 3), (ShapeRef(2), 7)];
         assert_eq!(frame.shapes, shapes);
         assert_eq!(frame.words, 8);
+    }
+
+    /// A unit whose sole result is a braced Sum of an Array of Reals or a
+    /// unit variant: the tag in slot 0, the Array in slot 1 with domain
+    /// `shape`, and the given stages.
+    fn outcome(shape: ShapeEntry, stages: Vec<Stage>) -> Unit {
+        let mut tables = Tables::default();
+        let (cells, cells_layout) = tables.reals();
+        let kind = tables.kinds.define(Kind::Sum(vec![
+            ("success".to_string(), Some(cells)),
+            ("retry".to_string(), None),
+        ]));
+        let tag = tables.layouts.define(Layout::Scalar(Scalar::I32));
+        let parts = vec![part(tag, 0, 0), part(cells_layout, 1, 0)];
+        let layout = tables.layouts.define(Layout::Group(parts));
+        let capacity = match &shape {
+            ShapeEntry::Runtime(_) => at(0),
+            fixed => fixed.clone(),
+        };
+        let port = tables.port(kind, layout, vec![shape], &[0, 1]);
+        Unit {
+            outputs: vec![port],
+            storage: vec![
+                Storage::Output(need(4, vec![])),
+                Storage::Output(need(8, vec![capacity])),
+            ],
+            shape_fields: vec![ShapeField::Domain { rank: 1 }],
+            stages,
+            ..tables.unit()
+        }
+    }
+
+    #[test]
+    fn a_braced_sum_result_shapes_its_payload_with_its_tag() {
+        // One stage writes the tag and determines the payload's domain, which
+        // is empty when the payload is not active; another fills the Array.
+        let staged = vec![stage(&[0], &[], &[0]), stage(&[1], &[0], &[])];
+        let checked = outcome(at(0), staged).check().unwrap();
+        assert_eq!(checked.governing(Slot(1)), [ShapeRef(0)]);
+        assert_eq!(checked.governing(Slot(0)), []);
+
+        // Filling the payload before its domain is produced is refused.
+        let early = vec![stage(&[1], &[0], &[]), stage(&[0], &[], &[0])];
+        let late = Defect::ShapeNotYetKnown {
+            stage: 0,
+            field: ShapeRef(0),
+        };
+        assert_eq!(outcome(at(0), early).check().defect(), Some(late));
+
+        // A payload that can only be inactive states its empty value, which
+        // owns no storage and needs no producer.
+        let empty = outcome(cells(0), vec![stage(&[0], &[], &[])]);
+        assert!(empty.check().is_ok());
     }
 }
 

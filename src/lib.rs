@@ -209,14 +209,15 @@ pub struct KindRef(pub u32);
 /// The logical structure of a value, expressed through references to its
 /// constituent fibers and kinds.
 ///
-/// An Array contains a fiber at each site. Optionals, Structs and Tuples may
-/// contain values of any kind. The types enforce the restriction that Array
-/// elements are fibers.
+/// An Array contains a fiber at each site. Optionals, Structs, Tuples and
+/// Sums may contain values of any kind. The types enforce the restriction
+/// that Array elements are fibers.
 ///
 /// Struct identity includes member names, order and kinds; Tuple identity
-/// follows its positions. Declaration names are excluded. A Struct and a
-/// Product remain distinct even with identical names and members, as do a
-/// Tuple and a Vector.
+/// follows its positions; Sum identity includes variant names, order and
+/// payload kinds. Declaration names are excluded. A Struct and a Product
+/// remain distinct even with identical names and members, as do a Tuple and a
+/// Vector, and a Sum and a Sum fiber.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Decoded Unicode text, distinct from a fiber or a collection of scalars.
@@ -266,6 +267,29 @@ pub enum Kind {
     Struct(Vec<(String, KindRef)>),
     /// Positions in order, each of any kind.
     Tuple(Vec<KindRef>),
+    /// Exactly one of at least two ordered, distinctly named variants, each
+    /// with an optional payload of any kind. It is not a fiber, even when
+    /// every payload is one, so it is never an Array element.
+    ///
+    /// Its layout is a Sum's [`Layout::Group`]: an Int tag holding the active
+    /// variant's position, then every variant's payload in declared order,
+    /// each with its own shape fields. A payload that is not active holds its
+    /// empty value: every scalar zero, every Optional absent, and every
+    /// String and Array empty, so an inactive Array owns no storage. Its
+    /// shape fields therefore always apply, whichever variant is active.
+    ///
+    /// A result states a payload's shape entry as a fixed value only where
+    /// that value holds whichever variant is active, as an empty value does.
+    /// A shape that a payload has only while active is a runtime shape value,
+    /// produced with the tag. On an input port, a fixed entry inside a payload
+    /// specializes the bound value as any other fixed entry does, inactive
+    /// payloads included.
+    ///
+    /// A bound value's tag is a variant position. A value whose tag is not is
+    /// an invalid binding: a holder that reads the tag reports it as one
+    /// rather than reading any variant. Description checks cannot read a tag.
+    /// A capture holds the active variant and its payload alone.
+    Sum(Vec<(String, Option<KindRef>)>),
 }
 
 /// A violation of the fiber or kind table's structural requirements.
@@ -284,6 +308,8 @@ pub enum KindDefect {
     /// A kind references itself or a later definition. References must point
     /// to earlier kinds, excluding recursive definitions.
     NotYetStated { at: KindRef, names: KindRef },
+    /// A Sum has fewer than two variants or repeats a variant name.
+    MalformedKind { at: KindRef },
     /// An Optional directly holds an Optional.
     NestedOptional { at: KindRef },
     /// Duplicate kind definitions.
@@ -372,9 +398,10 @@ pub enum Layout {
     /// Rational's numerator and denominator; a Complex value's `re` and `im`;
     /// or a Color's `r`, `g`, `b` and `a`. A Range uses the ordered I64 endpoints
     /// specified by its kind, with an empty group for an Open Range.
-    /// A Sum uses an Int tag for the
-    /// active variant's position, followed by all variant payloads in
-    /// declaration order. Inactive payloads contain zero.
+    /// A Sum, fiber or kind, uses an Int tag for the active variant's
+    /// position, followed by all variant payloads in declaration order.
+    /// Inactive payloads hold their empty value, which for a Sum fiber is
+    /// zero; [`Kind::Sum`] states it for other payloads.
     Group(Vec<Part>),
     /// A fixed number of equally spaced copies of one layout. Copies either
     /// share planes at distinct byte offsets or occupy separate planes. This
@@ -1952,7 +1979,8 @@ pub enum Stop {
     /// Allocation is entirely runtime-owned.
     Shortage,
     Cancelled,
-    /// An input was missing or did not match the unit's declared port.
+    /// An input was missing or did not match the unit's declared port,
+    /// including a Sum tag that is not a variant position.
     Binding(Node),
     /// The unit references memory not configured by this runtime.
     Unplaced(Memory),
@@ -2008,8 +2036,8 @@ pub enum Datum {
 /// fiber's flattened component labels do not establish its canonical kind.
 /// A captured value pairs this content with its producing kind tables.
 ///
-/// Gap: additional readback capabilities, including Sum decoding, paged
-/// Array payloads and direct device-backed rendering.
+/// Gap: additional readback capabilities, including Sum fiber decoding,
+/// paged Array payloads and direct device-backed rendering.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
     Absent,
@@ -2038,6 +2066,12 @@ pub enum Content {
     Tuple(Vec<Content>),
     /// Named Struct members in canonical kind order.
     Struct(Vec<(String, Content)>),
+    /// A [`Kind::Sum`]'s active variant, with its payload's content where the
+    /// variant has one. Inactive payloads are not captured.
+    Variant {
+        name: String,
+        payload: Option<Box<Content>>,
+    },
     Unreadable(Unshown),
 }
 
