@@ -529,8 +529,9 @@ pub enum RepresentationForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StateId(pub u32);
 
-/// A Param is fixed over a run: its value is given, or defaults, when the run
-/// begins and does not change until another run begins.
+/// A Param takes its given or default value at initialization. A selected
+/// recovery command may replace it between attempts at the same State version.
+/// Each attempt observes an immutable binding for every Param.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParamId(pub u32);
 
@@ -622,6 +623,73 @@ pub enum Demand {
 pub struct Update {
     pub id: UpdateId,
     pub writes: Vec<StateId>,
+    /// Absent for unconditional State writes.
+    pub decision: Option<StepDecision>,
+}
+
+/// A pure, ordinary value demand whose logical Int, represented as scalar I32,
+/// indexes the arms in order. The value and all proposed writes are computed
+/// against the same State and Param snapshot. Only the selected arm acts.
+#[derive(Clone, Debug)]
+pub struct StepDecision {
+    pub expression: Expression,
+    pub arms: Vec<StepArm>,
+}
+
+/// An arm of the outer step match in one accepted program.
+#[derive(Clone, Debug)]
+pub struct StepArm {
+    pub variant: String,
+    pub location: WrittenRange,
+    pub action: StepAction,
+}
+
+#[derive(Clone, Debug)]
+pub enum StepAction {
+    /// Publish the update's entire fixed write set and advance one version.
+    Commit,
+    /// Keep the last committed State and execute these commands in order.
+    Recover(Vec<RecoveryCommand>),
+}
+
+/// Immutable authored text shared by diagnostics for one accepted source.
+#[derive(Debug)]
+pub struct SourceText {
+    pub name: Option<std::path::PathBuf>,
+    pub text: String,
+}
+
+/// A half-open byte range in the source snapshot that owns it.
+#[derive(Clone, Debug)]
+pub struct WrittenRange {
+    pub source: std::sync::Arc<SourceText>,
+    pub bytes: std::ops::Range<usize>,
+}
+
+/// A literal recovery command checked in its declaring program.
+#[derive(Clone, Debug)]
+pub struct RecoveryCommand {
+    pub location: WrittenRange,
+    pub command: RecoveryAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RecoveryAction {
+    /// Replace the effective Param with the literal encoded for its kind.
+    Set { param: ParamId, value: Datum },
+    /// Finish execution at the last committed version.
+    Exit,
+}
+
+/// Why a supplier's step decision cannot be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecisionDefect {
+    Kind,
+    Writes,
+    Arms,
+    Variant { arm: usize },
+    Location { arm: usize },
+    Command { arm: usize, command: usize },
 }
 
 /// The declarations of an analyzed source. The supplier assigns identifiers;

@@ -4,6 +4,80 @@
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+impl Update {
+    /// Validate the parts of a decision known from the accepted program.
+    /// The supplied result's exact kind, layout and tag are checked by its reader.
+    pub fn check_decision(&self, program: &Program) -> Result<(), DecisionDefect> {
+        let Some(decision) = &self.decision else {
+            return Ok(());
+        };
+        let fiber = |kind| match program.kinds.get(kind) {
+            Some(Kind::Fiber(fiber)) => program.kinds.get_fiber(*fiber),
+            _ => None,
+        };
+        let declared = |node| program.declared.iter().find(|d| d.node == node);
+        if fiber(decision.expression.kind) != Some(&Fiber::Int) {
+            return Err(DecisionDefect::Kind);
+        }
+        match declared(decision.expression.node) {
+            Some(d) if d.kind != decision.expression.kind => return Err(DecisionDefect::Kind),
+            None if !matches!(decision.expression.node, Node::Derived(_)) => {
+                return Err(DecisionDefect::Kind)
+            }
+            _ => {}
+        }
+        let mut writes = BTreeSet::new();
+        if self.writes.is_empty()
+            || self
+                .writes
+                .iter()
+                .any(|s| !writes.insert(*s) || declared(Node::State(*s)).is_none())
+        {
+            return Err(DecisionDefect::Writes);
+        }
+        let arms = &decision.arms;
+        if arms.len() < 2
+            || arms.len().saturating_sub(1) > i32::MAX as usize
+            || arms
+                .iter()
+                .filter(|a| matches!(a.action, StepAction::Commit))
+                .count()
+                != 1
+        {
+            return Err(DecisionDefect::Arms);
+        }
+        let located = |r: &WrittenRange| {
+            r.bytes.start < r.bytes.end && r.source.text.get(r.bytes.clone()).is_some()
+        };
+        let mut variants = HashSet::new();
+        for (arm, a) in arms.iter().enumerate() {
+            if a.variant.is_empty() || !variants.insert(&a.variant) {
+                return Err(DecisionDefect::Variant { arm });
+            }
+            if !located(&a.location) {
+                return Err(DecisionDefect::Location { arm });
+            }
+            if let StepAction::Recover(commands) = &a.action {
+                for (command, c) in commands.iter().enumerate() {
+                    if !located(&c.location) {
+                        return Err(DecisionDefect::Command { arm, command });
+                    }
+                    if let RecoveryAction::Set { param, value } = c.command {
+                        let kind = declared(Node::Param(param)).and_then(|d| fiber(d.kind));
+                        if !matches!(
+                            (kind, value),
+                            (Some(Fiber::Int), Datum::Int(_)) | (Some(Fiber::Real), Datum::Real(_))
+                        ) {
+                            return Err(DecisionDefect::Command { arm, command });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 // Kinds: logical value structure
 
 impl Field {
