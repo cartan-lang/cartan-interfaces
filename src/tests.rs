@@ -343,13 +343,39 @@ mod chunks {
             chunk.complete(record(1, -2), last),
             Err(CompletionDefect::Version)
         );
-        // the predicate is a scalar Bool
+        // the predicate is a scalar Bool, and a node the program declares
+        // has the kind the request states
         let int = program.declared[0].kind;
-        asked.until = asked.until.map(|until| Expression { kind: int, ..until });
-        assert_eq!(
-            swap().check(&program, asked, Target::Wasm).unwrap_err(),
-            ChunkRefusal::Defect(ChunkDefect::Until)
-        );
+        let mut flag = program.clone();
+        flag.declared.push(Declared {
+            node: Node::State(StateId(5)),
+            label: "done".into(),
+            kind: boolean,
+            written: None,
+        });
+        let until = |node, kind| ChunkRequest {
+            until: Some(Expression { node, kind }),
+            ..asked.clone()
+        };
+        assert!(swap()
+            .check(&flag, until(Node::State(StateId(5)), boolean), Target::Wasm)
+            .is_ok());
+        for (node, kind) in [
+            (Node::Derived(DerivedId(4)), int),
+            // an Int State stated as a Bool
+            (Node::State(X), boolean),
+            // a State the program does not declare
+            (Node::State(StateId(6)), boolean),
+            (Node::Param(ParamId(3)), boolean),
+        ] {
+            assert_eq!(
+                swap()
+                    .check(&flag, until(node, kind), Target::Wasm)
+                    .unwrap_err(),
+                ChunkRefusal::Defect(ChunkDefect::Until),
+                "{node:?}"
+            );
+        }
     }
 
     #[test]
@@ -563,6 +589,15 @@ mod chunks {
                 ChunkDefect::Completion,
             ),
             (
+                // at least four, but not a word boundary
+                |chunk| {
+                    let mut loose = need(8);
+                    loose.align = 10;
+                    chunk.unit.storage[4] = Storage::Output(loose);
+                },
+                ChunkDefect::Completion,
+            ),
+            (
                 |chunk| {
                     let mut two = need(8);
                     two.capacity = Capacity(vec![ShapeEntry::Fixed(ShapeValue::Length(2))]);
@@ -589,16 +624,39 @@ mod chunks {
                 "case {index}"
             );
         }
-        // the update's decision must itself be well formed
-        let (mut program, _) = program(true);
-        if let Some(decision) = &mut program.updates[0].decision {
-            decision.arms[1].action = StepAction::Commit;
+        // the update's decision must itself be well formed: an extra or a
+        // missing commit arm, or a selector that is not an Int
+        for index in 0..3 {
+            let (mut program, boolean) = program(true);
+            let expected = if let Some(decision) = &mut program.updates[0].decision {
+                match index {
+                    0 => decision.arms[1].action = StepAction::Commit,
+                    1 => decision.arms[0].action = StepAction::Recover(Vec::new()),
+                    _ => decision.expression.kind = boolean,
+                }
+                if index == 2 {
+                    DecisionDefect::Kind
+                } else {
+                    DecisionDefect::Arms
+                }
+            } else {
+                unreachable!("a decided update")
+            };
+            assert_eq!(
+                swap()
+                    .check(&program, request(3), Target::Wasm)
+                    .unwrap_err(),
+                ChunkRefusal::Defect(ChunkDefect::Decision(expected)),
+                "decision {index}"
+            );
         }
+        // an input slot no port binds, read by the stage
+        let mut unbound = swap();
+        unbound.unit.storage.push(Storage::Input(need(4)));
+        unbound.unit.stages[0].reads.push(Slot(6));
         assert_eq!(
-            swap()
-                .check(&program, request(3), Target::Wasm)
-                .unwrap_err(),
-            ChunkRefusal::Defect(ChunkDefect::Decision(DecisionDefect::Arms))
+            refused(unbound, request(3)),
+            ChunkRefusal::Defect(ChunkDefect::UnboundInput(Slot(6)))
         );
         // the unit's own defects come first
         let mut chunk = swap();
@@ -647,6 +705,37 @@ mod chunks {
         counted.unit.storage[5] = Storage::Input(two);
         assert_eq!(
             refused(counted, request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
+        );
+        // a scalar input lies on a word boundary, and its bank with it: an
+        // input and a bank both aligned to 10 match and are both refused
+        let mut both = swap();
+        let mut ten = need(4);
+        ten.align = 10;
+        both.unit.storage[0] = Storage::Input(ten.clone());
+        both.unit.storage[2] = Storage::Output(ten);
+        assert_eq!(
+            refused(both, request(3)),
+            ChunkRefusal::Unsupported(ChunkUnsupported::Input(0))
+        );
+        for align in [2, 6, 10] {
+            let mut loose = swap();
+            let mut word = need(4);
+            word.align = align;
+            loose.unit.storage[5] = Storage::Input(word);
+            assert_eq!(
+                refused(loose, request(3)),
+                ChunkRefusal::Unsupported(ChunkUnsupported::Input(2)),
+                "align {align}"
+            );
+        }
+        // an empty count is not one element either
+        let mut empty = swap();
+        let mut none = need(4);
+        none.capacity = Capacity(vec![ShapeEntry::Fixed(ShapeValue::Length(0))]);
+        empty.unit.storage[5] = Storage::Input(none);
+        assert_eq!(
+            refused(empty, request(3)),
             ChunkRefusal::Unsupported(ChunkUnsupported::Input(2))
         );
         // a repeated entry would need its frames compared

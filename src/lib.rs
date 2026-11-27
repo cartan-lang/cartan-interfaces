@@ -1821,7 +1821,11 @@ pub enum ExpressionError<D> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkRequest {
     pub update: UpdateId,
-    /// A registered scalar Bool expression, evaluated as stated above.
+    /// A scalar Bool expression, evaluated as stated above. A State or
+    /// Param is one the program declares, and a declared node has the kind
+    /// stated here. An undeclared derived node is one the supplier
+    /// registered, its identity kept as [`Supplier::register_expression`]
+    /// keeps it.
     pub until: Option<Expression>,
     /// The most attempts the chunk may run: at least one and at most
     /// `i32::MAX`, the largest count a completion record holds.
@@ -1858,9 +1862,18 @@ pub struct ChunkRequest {
 ///   reads as valid.
 /// - Inputs are never written, which [`Unit::check`] also enforces.
 ///
-/// The runtime's part, after every submitted stage has retired:
-/// - It reads the completion record and decodes it with
-///   [`CheckedChunk::complete`].
+/// The runtime's part:
+/// - Before submitting, it confirms that the checked chunk answers the
+///   request and target it asked for, by [`CheckedChunk::request`] and
+///   [`CheckedChunk::target`]. A chunk checked for another request is well
+///   formed in its own context, so the comparison is not implied. A kept
+///   chunk is kept for the supplier and run it was supplied for.
+/// - It prepares the code for its target and binds every input as it binds
+///   any unit's, checking each bound value against its port.
+/// - After every submitted stage has retired, it reads the completion record
+///   and decodes it with [`CheckedChunk::complete`] on the chunk it
+///   submitted. A reported recovery arm is the arm of that accepted
+///   program's update.
 /// - Only then does it publish every written State at once, each from its
 ///   entry input or from the bank [`ChunkBanks::selected`] names, and run a
 ///   reported recovery's commands.
@@ -1875,7 +1888,7 @@ pub struct ChunkRequest {
 pub struct Chunk {
     pub unit: Unit,
     /// The completion record: one `Storage::Output` element of eight bytes,
-    /// aligned to at least four, holding two little-endian I32 words.
+    /// aligned to a multiple of four, holding two little-endian I32 words.
     ///
     /// Word 0 is the committed count, `0..=attempts`. Word 1 is the terminal
     /// code: `-1` when the budget was reached, `-2` when the predicate was
@@ -1925,15 +1938,16 @@ pub enum ChunkBanks {
 ///   [`Update::check_decision`], a bounded positive count and, where it has
 ///   one, a scalar Bool predicate.
 /// - The unit has no ordinary results. Its inputs are distinct States and
-///   Params on distinct slots, each declared by the program with that kind.
-///   Each written State has its own input port, in write order.
+///   Params on distinct slots, each declared by the program with that kind,
+///   and every input slot belongs to one of them. Each written State has its
+///   own input port, in write order.
 /// - Every bank has its input's plane count and storage requirements.
 /// - The completion record and every bank slot are distinct outputs that
 ///   some stage writes, and no other slot is a result.
 /// - The description fits the profile the contract supports so far:
 ///   - one owner: Linear memory for Wasm, `Device(0)` for Metal
 ///   - scalar Bool, Int and Real States and Params, laid out as I32 or F32
-///     in one element
+///     in one element aligned to a multiple of four
 ///   - no shape value, stencil, extent or window
 ///   - no two stages with one entry
 ///
@@ -1989,7 +2003,8 @@ pub enum ChunkDefect {
     /// The request allows no attempt, or more than a completion record
     /// counts.
     Attempts,
-    /// The predicate is not a scalar Bool.
+    /// The predicate is not a scalar Bool, names an undeclared State or
+    /// Param, or names a declared node of another kind.
     Until,
     /// The unit has ordinary outputs or selections.
     Results,
@@ -2001,6 +2016,8 @@ pub enum ChunkDefect {
     UndeclaredInput { input: u32 },
     /// An input's kind is not the program's declared kind for its node.
     InputKind { input: u32 },
+    /// An input slot that no input port binds, so no value can reach it.
+    UnboundInput(Slot),
     /// The written States do not correspond, in write order, to input ports
     /// of the update's written States.
     StateInput { state: u32 },
@@ -2011,8 +2028,8 @@ pub enum ChunkDefect {
     /// A bank slot is not an output with its input plane's storage
     /// requirements.
     BankSlot { state: u32, slot: Slot },
-    /// The completion slot is not an eight-byte output element aligned to
-    /// at least four.
+    /// The completion slot is not one eight-byte output element aligned to
+    /// a multiple of four.
     Completion,
     /// A slot has more than one role in the chunk: two input planes, two
     /// bank slots, or a bank slot and the completion record.
@@ -2033,7 +2050,8 @@ pub enum ChunkUnsupported {
     /// A slot outside the target's one memory.
     Memory(Slot),
     /// An input that is not a scalar Bool, Int or Real laid out as I32 or
-    /// F32 in one element, or that has shape fields or assumptions.
+    /// F32 in one element aligned to a multiple of four, or that has shape
+    /// fields or assumptions.
     Input(u32),
     /// A stage with an extent, a window or shape values.
     Stage(u32),

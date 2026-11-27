@@ -104,7 +104,20 @@ impl Chunk {
             return defect(D::Attempts);
         }
         if let Some(until) = &request.until {
-            if !is_fiber(&program.kinds, until.kind, Fiber::Bool) {
+            let declared = program
+                .declared
+                .iter()
+                .find(|declared| declared.node == until.node);
+            let named = match (until.node, declared) {
+                (Node::State(_) | Node::Param(_), None) => false,
+                (_, Some(declared)) => {
+                    program
+                        .kinds
+                        .same(declared.kind, &program.kinds, until.kind)
+                }
+                (Node::Derived(_), None) => true,
+            };
+            if !named || !is_fiber(&program.kinds, until.kind, Fiber::Bool) {
                 return defect(D::Until);
             }
         }
@@ -174,10 +187,17 @@ impl Chunk {
             }
             let one_element = port.planes.iter().all(|&plane| {
                 matches!(described.storage.get(plane.0 as usize),
-                    Some(Storage::Input(need)) if need.capacity.0.is_empty())
+                    Some(Storage::Input(need))
+                        if need.capacity.0.is_empty() && aligned_words(need.align))
             });
             if !one_element || !scalar_port(described, port) {
                 return unsupported(ChunkUnsupported::Input(input));
+            }
+        }
+        for (index, entry) in described.storage.iter().enumerate() {
+            let slot = Slot(index as u32);
+            if matches!(entry, Storage::Input(_)) && !planes.contains(&slot) {
+                return defect(D::UnboundInput(slot));
             }
         }
         if self.states.len() != update.writes.len() {
@@ -209,7 +229,9 @@ impl Chunk {
         let storage = |slot: Slot| described.storage.get(slot.0 as usize);
         match storage(self.completion) {
             Some(Storage::Output(need))
-                if need.element_bytes == 8 && need.align >= 4 && need.capacity.0.is_empty() => {}
+                if need.element_bytes == 8
+                    && aligned_words(need.align)
+                    && need.capacity.0.is_empty() => {}
             _ => return defect(D::Completion),
         }
         // Each result slot in the order its role is stated: the completion
@@ -296,6 +318,11 @@ fn scalar_port(unit: &Unit, port: &InputPort) -> bool {
         Scalar::I64 | Scalar::F64 => false,
     };
     fits && port.planes.len() == 1 && port.shape.is_empty() && port.assumes.is_empty()
+}
+
+/// Whether an alignment places every element on a four-byte word boundary.
+fn aligned_words(align: u32) -> bool {
+    align != 0 && align % 4 == 0
 }
 
 /// Whether two slots have the same storage requirements.
