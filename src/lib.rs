@@ -606,7 +606,9 @@ pub enum Demand {
     /// result, so every unit reads a Param one way.
     Default(ParamId),
     /// The next value assigned to one State by an update block, computed from
-    /// the current State.
+    /// the current State. For a conditional update this value is defined
+    /// on the selected commit arm. A runtime can prepare the unit up front;
+    /// it must guard evaluation by the decision on that same snapshot.
     Next { update: UpdateId, state: StateId },
 }
 
