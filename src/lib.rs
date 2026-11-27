@@ -273,17 +273,25 @@ pub enum Kind {
     ///
     /// Its layout is a Sum's [`Layout::Group`]: an Int tag holding the active
     /// variant's position, then every variant's payload in declared order,
-    /// each with its own shape fields. A payload that is not active holds its
-    /// empty value: every scalar zero, every Optional absent, and every
-    /// String and Array empty, so an inactive Array owns no storage. Its
-    /// shape fields therefore always apply, whichever variant is active.
+    /// each with its own shape fields. An inactive payload holds the valid
+    /// Default of its kind, recursively. For example, rational zero has
+    /// numerator 0 and denominator 1. A bounded positive-rank Array has
+    /// zero extents at origin zero. A rank-zero Array holds one default
+    /// element. An Optional is absent and its inner fields are inapplicable.
+    /// A nested Sum uses its first variant with that variant's default payload.
+    /// A Sum fiber within a payload follows its own padding rules.
     ///
-    /// A result states a payload's shape entry as a fixed value only where
-    /// that value holds whichever variant is active, as an empty value does.
-    /// A shape that a payload has only while active is a runtime shape value,
-    /// produced with the tag. On an input port, a fixed entry inside a payload
-    /// specializes the bound value as any other fixed entry does, inactive
-    /// payloads included.
+    /// Each Default preserves the declared kind, including axis and Range
+    /// forms. A producer reports an unsupported representation when it cannot
+    /// construct a valid Default of that kind. An open Range retains its
+    /// open ends. The finite stored portion of an open Array remains a gap.
+    ///
+    /// A tag does not by itself change which shape fields apply. Ordinary
+    /// Optional presence still governs enclosed fields. A fixed shape entry
+    /// must hold wherever it applies. A result can reuse an input shape
+    /// when they are known to agree for every possible outcome. Otherwise
+    /// the producer supplies the selected shape before any operation that
+    /// needs it, according to the ordinary shape dependency rules.
     ///
     /// A bound value's tag is a variant position. A value whose tag is not is
     /// an invalid binding: a holder that reads the tag reports it as one
@@ -400,8 +408,9 @@ pub enum Layout {
     /// specified by its kind, with an empty group for an Open Range.
     /// A Sum, fiber or kind, uses an Int tag for the active variant's
     /// position, followed by all variant payloads in declaration order.
-    /// Inactive payloads hold their empty value, which for a Sum fiber is
-    /// zero; [`Kind::Sum`] states it for other payloads.
+    /// A Sum fiber has zero padding in the leaves of inactive variants.
+    /// A general Sum holds a valid Default in each inactive payload slot,
+    /// as specified by [`Kind::Sum`].
     Group(Vec<Part>),
     /// A fixed number of equally spaced copies of one layout. Copies either
     /// share planes at distinct byte offsets or occupy separate planes. This
