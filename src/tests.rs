@@ -3365,7 +3365,7 @@ mod unit {
     }
 
     #[test]
-    fn scratch_stencils_require_a_closed_rank_one_source_and_its_dynamic_use() {
+    fn closed_scratch_stencils_require_rank_one_and_their_dynamic_use() {
         let mut unit = scratch_window_unit(at(0));
         unit.stages.insert(0, stage(&[], &[], &[0]));
         let checked = unit.clone().check().unwrap();
@@ -3414,7 +3414,7 @@ mod unit {
 
         let invalid = Some(Defect::InvalidStencil(StencilRef(0)));
         for (domain, axis) in [
-            (at(0), AxisKind::Periodic),
+            (at(0), AxisKind::Open),
             (at(1), AxisKind::Closed),
             (ShapeEntry::Fixed(ShapeValue::Length(7)), AxisKind::Closed),
         ] {
@@ -3424,6 +3424,212 @@ mod unit {
         }
         unit.stencils[0].valid_coordinates = Some(CoordinateBounds { min: 17, max: 10 });
         assert_eq!(unit.check().defect(), invalid);
+    }
+
+    /// Four private planes share one periodic stencil, all written over
+    /// the same domain as the consumer and the bound State.
+    fn periodic_scratch_unit(rank: usize, axes: Option<Vec<Axis>>) -> Unit {
+        let mut unit = state_slab_unit(vec![AxisKind::Periodic; rank], axes);
+        let domain = unit.stages[0].extent.clone().unwrap();
+        let planes: Vec<_> = (2..6).map(Slot).collect();
+        unit.storage.extend(
+            planes
+                .iter()
+                .map(|_| Storage::Scratch(need(8, vec![domain.clone()]))),
+        );
+        unit.stencils.push(Stencil {
+            source: StencilSource::Scratch {
+                domain,
+                axis: AxisKind::Periodic,
+            },
+            min_offset: -1,
+            max_offset: 1,
+            valid_coordinates: Some(CoordinateBounds { min: -4, max: 0 }),
+        });
+
+        let mut producer = unit.stages[0].clone();
+        producer.entry = "produce".into();
+        producer.writes = planes.clone();
+        producer.window.as_mut().unwrap().writes = vec![by_site(1); planes.len()];
+        let consumer = &mut unit.stages[0];
+        consumer.entry = "consume".into();
+        consumer.reads = planes;
+        consumer.window.as_mut().unwrap().reads = vec![Some(StencilRef(1)); consumer.reads.len()];
+        unit.stages.insert(0, producer);
+        unit
+    }
+
+    fn scratch_axes() -> Vec<Axis> {
+        vec![
+            Axis {
+                origin: -4,
+                extent: 5,
+            },
+            Axis {
+                origin: 7,
+                extent: 3,
+            },
+            Axis {
+                origin: 2,
+                extent: 9,
+            },
+        ]
+    }
+
+    #[test]
+    fn periodic_scratch_shares_a_frame_start_for_each_plane() {
+        for rank in 1..=3 {
+            let axes = &scratch_axes()[..rank];
+            let mut empty = axes.to_vec();
+            empty[rank - 1].extent = 0;
+            for geometry in [None, Some(axes.to_vec()), Some(empty)] {
+                let dynamic = geometry.is_none();
+                let checked = periodic_scratch_unit(rank, geometry).check().unwrap();
+                let unit = checked.unit();
+                let frame = unit.stages[1].frame(&unit.shape_fields);
+                assert_eq!(frame.slots, [Slot(2), Slot(3), Slot(4), Slot(5), Slot(1)]);
+                let first = 5 + if dynamic { 2 * rank as u32 } else { 0 };
+                assert_eq!(frame.words, first + 3);
+                assert_eq!(
+                    frame.window,
+                    Some(WindowFrame {
+                        first,
+                        count: first + 1,
+                        starts: vec![(StencilRef(1), first + 2)],
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn periodic_scratch_requires_the_consumers_exact_domain() {
+        let read = Some(Defect::StencilRead {
+            stage: 1,
+            slot: Slot(2),
+            stencil: StencilRef(1),
+        });
+        let mut unequal = scratch_window_unit(scratch_domain());
+        let StencilSource::Scratch { axis, .. } = &mut unequal.stencils[0].source else {
+            unreachable!("scratch stencil fixture");
+        };
+        *axis = AxisKind::Periodic;
+        assert_eq!(
+            unequal.check().defect(),
+            Some(Defect::StencilRead {
+                stage: 1,
+                slot: Slot(0),
+                stencil: StencilRef(0)
+            })
+        );
+
+        let axes = scratch_axes()[..2].to_vec();
+        let mut shifted = axes.clone();
+        shifted[1].origin += 1;
+        let mut reshaped = axes.clone();
+        reshaped.swap(0, 1);
+        for changed in [shifted, reshaped] {
+            let mut unit = periodic_scratch_unit(2, Some(axes.clone()));
+            let extent = ShapeEntry::Fixed(ShapeValue::Domain(changed));
+            unit.stages[1].extent = Some(extent.clone());
+            unit.outputs[0].shape = vec![extent.clone()];
+            unit.storage[1] = Storage::Output(need(8, vec![extent]));
+            assert_eq!(unit.check().defect(), read);
+        }
+
+        let mut unit = periodic_scratch_unit(2, None);
+        unit.shape_fields.push(ShapeField::Domain { rank: 2 });
+        unit.stages.insert(0, stage(&[], &[], &[1]));
+        unit.stages[2].extent = Some(at(1));
+        unit.stages[2].uses.push(ShapeRef(1));
+        unit.outputs[0].shape = vec![at(1)];
+        unit.storage[1] = Storage::Output(need(8, vec![at(1)]));
+        assert_eq!(
+            unit.check().defect(),
+            Some(Defect::StencilRead {
+                stage: 2,
+                slot: Slot(2),
+                stencil: StencilRef(1)
+            })
+        );
+    }
+
+    #[test]
+    fn periodic_scratch_checks_each_planes_latest_writer_after_reuse() {
+        let axes = scratch_axes()[..2].to_vec();
+        let unit = periodic_scratch_unit(2, Some(axes.clone()));
+        let read = |stage, slot| {
+            Some(Defect::StencilRead {
+                stage,
+                slot,
+                stencil: StencilRef(1),
+            })
+        };
+
+        let mut missing = unit.clone();
+        missing.stages[0].writes.pop();
+        missing.stages[0].window.as_mut().unwrap().writes.pop();
+        assert_eq!(missing.check().defect(), read(1, Slot(5)));
+
+        let mut reused = unit.clone();
+        let mut latest = reused.stages[0].clone();
+        latest.entry = "rewrite".into();
+        latest.writes.truncate(1);
+        latest.window.as_mut().unwrap().writes.truncate(1);
+        let mut again = reused.stages[1].clone();
+        again.entry = "consume_again".into();
+        reused.stages.extend([latest, again]);
+        reused.clone().check().unwrap();
+
+        let mut unwindowed = reused.clone();
+        unwindowed.stages[2].window = None;
+        assert_eq!(unwindowed.check().defect(), read(3, Slot(2)));
+
+        let mut wrong_writer_domain = reused;
+        let mut shifted = axes.clone();
+        shifted[0].origin += 1;
+        wrong_writer_domain.stages[2].extent = Some(ShapeEntry::Fixed(ShapeValue::Domain(shifted)));
+        assert_eq!(wrong_writer_domain.check().defect(), read(3, Slot(2)));
+
+        let mut bad_capacity = unit;
+        bad_capacity.storage[2] = Storage::Scratch(need(8, vec![cells(14)]));
+        assert_eq!(
+            bad_capacity.check().defect(),
+            Some(Defect::WindowCapacity {
+                stage: 0,
+                slot: Slot(2)
+            })
+        );
+
+        let mut empty = axes;
+        empty[1].extent = 0;
+        let mut wrong_ownership = periodic_scratch_unit(2, Some(empty));
+        wrong_ownership.stages[0].window.as_mut().unwrap().writes[0] = by_site(2);
+        assert_eq!(wrong_ownership.check().defect(), read(1, Slot(2)));
+    }
+
+    #[test]
+    fn periodic_scratch_requires_a_finite_domain_and_declared_shape_use() {
+        let unit = periodic_scratch_unit(2, None);
+        let invalid = Some(Defect::InvalidStencil(StencilRef(1)));
+        for (domain, axis) in [
+            (at(0), AxisKind::Open),
+            (at(0), AxisKind::OpenBelow),
+            (at(0), AxisKind::OpenAbove),
+            (at(8), AxisKind::Periodic),
+            (ShapeEntry::Fixed(ShapeValue::Length(5)), AxisKind::Periodic),
+            (
+                ShapeEntry::Fixed(ShapeValue::Domain(vec![])),
+                AxisKind::Periodic,
+            ),
+        ] {
+            let mut malformed = unit.clone();
+            malformed.stencils[1].source = StencilSource::Scratch { domain, axis };
+            assert_eq!(malformed.check().defect(), invalid);
+        }
+        let mut missing_use = unit;
+        missing_use.stages[1].uses.clear();
+        assert_eq!(missing_use.check().defect(), Some(Defect::ExtentUnused(1)));
     }
 
     #[test]

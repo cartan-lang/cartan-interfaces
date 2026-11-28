@@ -1848,7 +1848,7 @@ impl Unit {
                 let domain = self.stencil_input_domain(port).ok_or(mismatch)?;
                 (need, domain, Some(port))
             }
-            (StencilSource::Scratch { domain, .. }, Storage::Scratch(need)) => {
+            (StencilSource::Scratch { domain, axis }, Storage::Scratch(need)) => {
                 let writer = latest_writers[at].ok_or(mismatch)?;
                 let window = writer.window.as_ref().ok_or(mismatch)?;
                 let by_site = writer
@@ -1857,6 +1857,7 @@ impl Unit {
                     .zip(&window.writes)
                     .find_map(|(&slot, &ownership)| (slot == backing).then_some(ownership));
                 if writer.extent.as_ref() != Some(domain)
+                    || (*axis == AxisKind::Periodic && stage.extent.as_ref() != Some(domain))
                     || !matches!(by_site, Some(WriteOwnership::BySite { elements }) if elements.get() == 1)
                 {
                     return Err(mismatch);
@@ -2140,9 +2141,11 @@ impl Unit {
                     .inputs
                     .get(*input as usize)
                     .is_some_and(|port| self.stencil_input_domain(port).is_some()),
-                StencilSource::Scratch { domain, axis } => {
-                    *axis == AxisKind::Closed && self.domain_rank(domain) == Some(1)
-                }
+                StencilSource::Scratch { domain, axis } => match axis {
+                    AxisKind::Closed => self.domain_rank(domain) == Some(1),
+                    AxisKind::Periodic => self.domain_rank(domain).is_some_and(|rank| rank > 0),
+                    _ => false,
+                },
             };
             if stencil.min_offset > stencil.max_offset
                 || stencil

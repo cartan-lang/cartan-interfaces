@@ -1001,12 +1001,18 @@ pub enum StencilSource {
     /// possibly inside an Optional. Above rank one, the port must name a
     /// [State](Node::State).
     Input(u32),
-    /// A definitely applicable dense rank-one scratch Array on a closed axis. The
-    /// stage read names the scratch slot. Its latest preceding writer must
+    /// A definitely applicable dense scratch Array with a closed rank-one
+    /// domain or a periodic leading axis on a finite domain of positive rank.
+    /// The stage read names the scratch slot. Its latest preceding writer must
     /// initialize one plane element per site as a checked [by-site
-    /// write](WriteOwnership::BySite) over this exact domain. The slot's
-    /// capacity is that domain's extent. A dynamic domain is among the
-    /// consumer's [uses](Stage::uses).
+    /// write](WriteOwnership::BySite) over the stated domain, which also gives
+    /// the slot's capacity. A dynamic domain is among the consumer's
+    /// [uses](Stage::uses).
+    ///
+    /// A periodic scratch read requires the consumer's extent and the writer's
+    /// extent to use the same fixed Domain or runtime shape reference. The
+    /// source's leading axis form determines normalization. The supplier's
+    /// coverage proof includes every applicable hit on the trailing axes.
     Scratch { domain: ShapeEntry, axis: AxisKind },
 }
 
@@ -1082,7 +1088,8 @@ pub enum WriteOwnership {
 /// Otherwise bind the complete source within that same coordinate profile.
 /// A certified closed rank-one scratch read may compact across
 /// same-origin domains of different extents. Clip its mathematical read
-/// interval to the actual source.
+/// interval to the actual source. A periodic scratch read uses the
+/// [shared Domain](StencilSource::Scratch) of its writer and consumer.
 ///
 /// A compact read packs full rows. A leading periodic seam can split
 /// those rows into two source spans in traversal order. Clip a closed
