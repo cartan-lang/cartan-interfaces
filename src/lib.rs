@@ -1827,6 +1827,18 @@ pub struct Expression {
     pub kind: KindRef,
 }
 
+/// How an integer workload can be counted across accepted updates.
+/// A supplier may always return `PerUpdate`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkCount {
+    /// Evaluate the expression on each accepted update's input State.
+    PerUpdate,
+    /// The expression cannot change while live Params remain bound.
+    PerBinding,
+    /// The expression is exactly the site count of this held finite Array State.
+    StateSites(StateId),
+}
+
 /// Why expression registration did not extend the accepted program.
 #[derive(Debug)]
 pub enum ExpressionError<D> {
@@ -2226,6 +2238,12 @@ pub trait Supplier {
         _text: &str,
     ) -> Result<Expression, ExpressionError<Self::Diagnostic>> {
         Err(ExpressionError::Unsupported)
+    }
+
+    /// Evidence for counting the work of a scalar Int expression. Applies
+    /// to authored and registered expressions in this supplier's identity scope.
+    fn work_count(&self, _expression: Expression) -> WorkCount {
+        WorkCount::PerUpdate
     }
 
     /// Register a closed override for a configurable input in the accepted
