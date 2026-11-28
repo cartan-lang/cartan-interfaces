@@ -595,12 +595,12 @@ pub struct Declared {
 pub enum Demand {
     /// The current value of a derived node, Param or State.
     Value(Node),
-    /// A State's initial value. Initial values are closed: they read neither
-    /// States nor Params. If a State begins absent and later receives a field
-    /// computed from Params, an ordinary binding supplies that field.
+    /// A State's initial value during fresh construction. A declaration default
+    /// is closed. An init-block write may depend on private constructor inputs.
+    /// Neither form reads current State or live Params.
     Initial(StateId),
     /// A Param's default value when none is supplied at launch. Defaults are
-    /// closed under the same restriction as initial values.
+    /// closed for both live Params and private constructor inputs.
     ///
     /// A value given at launch is stored with the layout of this demand's
     /// result, so every unit reads a Param one way.
@@ -694,6 +694,26 @@ pub enum DecisionDefect {
     Command { arm: usize, command: usize },
 }
 
+/// A private input to fresh State construction. Its identifier shares the
+/// Param identifier space. Only initial demands can depend on this input.
+/// Its label is unique among configurable inputs and lives outside ordinary
+/// expression scope. The default uses [`Demand::Default`].
+#[derive(Clone, Debug)]
+pub struct InitParam {
+    pub id: ParamId,
+    pub label: String,
+    pub kind: KindRef,
+}
+
+/// A document default for counting the work of an accepted update. The
+/// expression has scalar Int kind and is evaluated on the update's input
+/// snapshot. Its source spelling is retained for presentation.
+#[derive(Clone, Debug)]
+pub struct RunZones {
+    pub expression: Expression,
+    pub text: String,
+}
+
 /// The declarations of an analyzed source. The supplier assigns identifiers;
 /// the runtime treats them as opaque and uses labels to resolve user
 /// requests.
@@ -702,6 +722,10 @@ pub struct Program {
     /// Unique kind definitions used by declarations and registered expressions.
     pub kinds: Kinds,
     pub declared: Vec<Declared>,
+    /// Constructor inputs in source order. These do not appear in `declared`.
+    pub init_params: Vec<InitParam>,
+    /// The document's live zones expression, when configured.
+    pub zones: Option<RunZones>,
     /// Update blocks in source order, which does not prescribe execution
     /// order. All writes from one execution of a block take effect
     /// atomically.
