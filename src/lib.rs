@@ -2228,6 +2228,20 @@ pub trait Supplier {
         Err(ExpressionError::Unsupported)
     }
 
+    /// Register a closed override for a configurable input in the accepted
+    /// root's lexical scope. The result has the declared kind and uses the
+    /// ordinary value demand. Constants and closed helper calls are allowed.
+    /// The expression cannot depend on State or on a live or private Param.
+    /// Registration has the same atomicity and identity rules as
+    /// [`Supplier::register_expression`].
+    fn register_parameter_expression(
+        &mut self,
+        _param: ParamId,
+        _text: &str,
+    ) -> Result<Expression, ExpressionError<Self::Diagnostic>> {
+        Err(ExpressionError::Unsupported)
+    }
+
     /// A diagnostic as structured data, for an application's one formatter.
     /// A diagnostic is never identified or parsed by its text. It needs no
     /// supplier, so a document that was refused can still be described.
