@@ -1703,6 +1703,84 @@ impl ShapeField {
     }
 }
 
+impl FrameValue {
+    /// The value in `frame`, or none for a word outside it.
+    fn value(self, frame: &[u64]) -> Option<u64> {
+        match self {
+            FrameValue::Word(word) => frame.get(word as usize).copied(),
+            FrameValue::Constant(constant) => Some(constant),
+        }
+    }
+}
+
+impl FrameTest {
+    /// Whether the test holds of `frame`, the words of one launch laid out
+    /// as [`Stage::frame`] gives them. With an empty frame, only a test of
+    /// constants alone can hold, so a planner decides those the same way.
+    pub fn holds(&self, frame: &[u64]) -> bool {
+        match self {
+            FrameTest::Equal(a, b) => {
+                matches!((a.value(frame), b.value(frame)), (Some(a), Some(b)) if a == b)
+            }
+            FrameTest::IntSpan {
+                origin,
+                extent,
+                least,
+                greatest,
+            } => match (origin.value(frame), extent.value(frame)) {
+                (Some(_), Some(0)) => true,
+                (Some(origin), Some(extent)) => {
+                    let origin = i128::from(origin as i64);
+                    let first = origin + i128::from(*least);
+                    let last = origin + i128::from(extent) - 1 + i128::from(*greatest);
+                    first >= i128::from(i32::MIN) && last <= i128::from(i32::MAX)
+                }
+                _ => false,
+            },
+            FrameTest::Product { extents, most } => {
+                // Every word is read first, so a missing one fails even
+                // after a zero; a zero factor is found before multiplying.
+                let Some(extents) = extents
+                    .iter()
+                    .map(|extent| extent.value(frame))
+                    .collect::<Option<Vec<u64>>>()
+                else {
+                    return false;
+                };
+                extents.contains(&0)
+                    || extents
+                        .iter()
+                        .try_fold(1u64, |product, extent| product.checked_mul(*extent))
+                        .is_some_and(|product| product <= *most)
+            }
+        }
+    }
+}
+
+impl FastEntry {
+    /// Whether every test holds of `frame`, the words of one launch laid out
+    /// as [`Stage::frame`] gives them.
+    pub fn holds(&self, frame: &[u64]) -> bool {
+        self.tests.iter().all(|test| test.holds(frame))
+    }
+
+    /// The words the tests read.
+    pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
+        let word = |value: &FrameValue| match value {
+            FrameValue::Word(word) => Some(*word),
+            FrameValue::Constant(_) => None,
+        };
+        self.tests.iter().flat_map(move |test| {
+            let values: Vec<FrameValue> = match test {
+                FrameTest::Equal(a, b) => vec![*a, *b],
+                FrameTest::IntSpan { origin, extent, .. } => vec![*origin, *extent],
+                FrameTest::Product { extents, .. } => extents.clone(),
+            };
+            values.into_iter().filter_map(move |value| word(&value))
+        })
+    }
+}
+
 impl Stage {
     /// Derive the launch frame from the unit's shape-field table. The
     /// referenced shapes and the frame's word count must be valid, as

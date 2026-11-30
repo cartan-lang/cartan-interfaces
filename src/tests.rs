@@ -3159,6 +3159,33 @@ mod unit {
     }
 
     #[test]
+    fn a_product_test_is_exact_past_every_integer_width() {
+        let product = |extents: &[FrameValue], most| FrameTest::Product {
+            extents: extents.to_vec(),
+            most,
+        };
+        let (word, constant) = (FrameValue::Word, FrameValue::Constant);
+        let wide = constant(1 << 32);
+        // 2^128 wraps 128-bit arithmetic to zero; it is past every bound.
+        assert!(!product(&[wide; 4], u64::MAX).holds(&[]));
+        assert!(!product(&[word(0); 4], u64::MAX).holds(&[1 << 32]));
+        assert!(!product(&[wide, wide], u64::MAX).holds(&[]));
+        // A zero factor before or after factors whose product overflows.
+        for at in [0, 4] {
+            let mut extents = vec![wide; 4];
+            extents.insert(at, constant(0));
+            assert!(product(&extents, 0).holds(&[]), "zero at {at}");
+        }
+        // A missing word fails, even after a zero.
+        assert!(!product(&[constant(0), word(1)], 0).holds(&[0]));
+        // The bound itself, as a planner and a runtime both decide it.
+        let most = i32::MAX as u64 - 1;
+        assert!(product(&[constant(46_341), constant(46_340)], most).holds(&[]));
+        assert!(!product(&[constant(46_341), constant(46_341)], most).holds(&[]));
+        assert!(product(&[word(0), word(1)], most).holds(&[46_341, 46_340]));
+    }
+
+    #[test]
     fn a_fast_entry_is_named_apart_and_tests_only_its_frame() {
         let unit = |entry: &str, word| Unit {
             shape_fields: vec![ShapeField::Domain { rank: 1 }],

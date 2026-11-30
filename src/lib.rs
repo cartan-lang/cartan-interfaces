@@ -1249,72 +1249,23 @@ pub enum FrameValue {
 }
 
 /// A condition on the words of one launch's frame. An origin is read as a
-/// signed 64-bit value and an extent as an unsigned one.
+/// signed 64-bit value and an extent as an unsigned one. A test that reads a
+/// word outside the frame fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameTest {
     /// The two values have the same bits.
     Equal(FrameValue, FrameValue),
     /// The extent is zero, or every coordinate from `origin + least` through
-    /// `origin + extent - 1 + greatest` is a source Int.
+    /// `origin + extent - 1 + greatest` is a signed 32-bit integer.
     IntSpan {
         origin: FrameValue,
         extent: FrameValue,
         least: i32,
         greatest: i32,
     },
-    /// The product of the extents is at most `most`.
+    /// The exact product of the extents is at most `most`. A zero extent
+    /// makes the product zero whatever the others are.
     Product { extents: Vec<FrameValue>, most: u64 },
-}
-
-impl FastEntry {
-    /// Whether every test holds of `frame`, the words of one launch laid out
-    /// as [`Stage::frame`] gives them. A word outside the frame fails.
-    pub fn holds(&self, frame: &[u64]) -> bool {
-        let value = |value: &FrameValue| match value {
-            FrameValue::Word(word) => frame.get(*word as usize).copied(),
-            FrameValue::Constant(constant) => Some(*constant),
-        };
-        self.tests.iter().all(|test| match test {
-            FrameTest::Equal(a, b) => matches!((value(a), value(b)), (Some(a), Some(b)) if a == b),
-            FrameTest::IntSpan {
-                origin,
-                extent,
-                least,
-                greatest,
-            } => match (value(origin), value(extent)) {
-                (Some(_), Some(0)) => true,
-                (Some(origin), Some(extent)) => {
-                    let origin = i128::from(origin as i64);
-                    let first = origin + i128::from(*least);
-                    let last = origin + i128::from(extent) - 1 + i128::from(*greatest);
-                    first >= i128::from(i32::MIN) && last <= i128::from(i32::MAX)
-                }
-                _ => false,
-            },
-            FrameTest::Product { extents, most } => extents
-                .iter()
-                .try_fold(1u128, |product, extent| {
-                    Some(product * u128::from(value(extent)?))
-                })
-                .is_some_and(|product| product <= u128::from(*most)),
-        })
-    }
-
-    /// The words the tests read.
-    pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
-        let word = |value: &FrameValue| match value {
-            FrameValue::Word(word) => Some(*word),
-            FrameValue::Constant(_) => None,
-        };
-        self.tests.iter().flat_map(move |test| {
-            let values: Vec<FrameValue> = match test {
-                FrameTest::Equal(a, b) => vec![*a, *b],
-                FrameTest::IntSpan { origin, extent, .. } => vec![*origin, *extent],
-                FrameTest::Product { extents, .. } => extents.clone(),
-            };
-            values.into_iter().filter_map(move |value| word(&value))
-        })
-    }
 }
 
 /// A compiled computation's runtime description.
