@@ -595,12 +595,11 @@ pub struct Declared {
 pub enum Demand {
     /// The current value of a derived node, Param or State.
     Value(Node),
-    /// A State's initial value during fresh construction. A declaration default
-    /// is closed. An init-block write may depend on private constructor inputs.
-    /// Neither form reads current State or live Params.
+    /// A State's initial value when a run is initialized: its declaration's
+    /// initializer, which may read the current Params but no State.
     Initial(StateId),
-    /// A Param's default value when none is supplied at launch. Defaults are
-    /// closed for both live Params and private constructor inputs.
+    /// A Param's default value when none is supplied at launch. A default is
+    /// closed: it reads no Param or State.
     ///
     /// A value given at launch is stored with the layout of this demand's
     /// result, so every unit reads a Param one way.
@@ -694,17 +693,6 @@ pub enum DecisionDefect {
     Command { arm: usize, command: usize },
 }
 
-/// A private input to fresh State construction. Its identifier shares the
-/// Param identifier space. Only initial demands can depend on this input.
-/// Its label is unique among configurable inputs and lives outside ordinary
-/// expression scope. The default uses [`Demand::Default`].
-#[derive(Clone, Debug)]
-pub struct InitParam {
-    pub id: ParamId,
-    pub label: String,
-    pub kind: KindRef,
-}
-
 /// A document default for counting the work of an accepted update. The
 /// expression has scalar Int kind and is evaluated on the update's input
 /// snapshot. Its source spelling is retained for presentation.
@@ -722,8 +710,6 @@ pub struct Program {
     /// Unique kind definitions used by declarations and registered expressions.
     pub kinds: Kinds,
     pub declared: Vec<Declared>,
-    /// Constructor inputs in source order. These do not appear in `declared`.
-    pub init_params: Vec<InitParam>,
     /// The document's live zones expression, when configured.
     pub zones: Option<RunZones>,
     /// Update blocks in source order, which does not prescribe execution
@@ -2308,20 +2294,6 @@ pub trait Supplier {
     /// to authored and registered expressions in this supplier's identity scope.
     fn work_count(&self, _expression: Expression) -> WorkCount {
         WorkCount::PerUpdate
-    }
-
-    /// Register a closed override for a configurable input in the accepted
-    /// root's lexical scope. The result has the declared kind and uses the
-    /// ordinary value demand. Constants and closed helper calls are allowed.
-    /// The expression cannot depend on State or on a live or private Param.
-    /// Registration has the same atomicity and identity rules as
-    /// [`Supplier::register_expression`].
-    fn register_parameter_expression(
-        &mut self,
-        _param: ParamId,
-        _text: &str,
-    ) -> Result<Expression, ExpressionError<Self::Diagnostic>> {
-        Err(ExpressionError::Unsupported)
     }
 
     /// A diagnostic as structured data, for an application's one formatter.
