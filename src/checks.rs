@@ -2238,6 +2238,13 @@ impl Unit {
             }
         }
 
+        // A fast entry's name means one function in one role.
+        let stage_entries: HashSet<&str> = self
+            .stages
+            .iter()
+            .map(|stage| stage.entry.as_str())
+            .collect();
+        let mut fast_entries: HashMap<&str, &str> = HashMap::new();
         // Track preceding writers for scratch certificates and first provision.
         let mut latest_writers = vec![None; self.storage.len()];
         for (index, stage) in self.stages.iter().enumerate() {
@@ -2333,8 +2340,12 @@ impl Unit {
                 .checked_frame(&self.shape_fields)
                 .ok_or(Defect::FrameTooLarge(index))?;
             if let Some(fast) = &stage.fast {
+                let named_for = *fast_entries
+                    .entry(fast.entry.as_str())
+                    .or_insert(stage.entry.as_str());
                 if fast.entry.is_empty()
-                    || fast.entry == stage.entry
+                    || stage_entries.contains(fast.entry.as_str())
+                    || named_for != stage.entry
                     || fast.words().any(|word| word >= frame.words)
                 {
                     return Err(Defect::FastEntry(index));

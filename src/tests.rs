@@ -3186,6 +3186,39 @@ mod unit {
                 "{entry} {word}"
             );
         }
+        // A second stage: another stage's entry is not a fast entry's name,
+        // and one fast entry serves only stages that share their entry.
+        let second = |entry: &str, fast: &str| {
+            let mut unit = unit("fill_fast", 1);
+            let first = unit.stages[0].clone();
+            unit.stages.push(Stage {
+                entry: entry.into(),
+                fast: Some(FastEntry {
+                    entry: fast.into(),
+                    ..first.fast.clone().unwrap()
+                }),
+                // It uses the shape the first stage determines.
+                ..stage(&[], &[0], &[])
+            });
+            unit
+        };
+        second("fill", "fill_fast")
+            .check()
+            .expect("two stages of one entry share its fast entry");
+        second("other", "other_fast")
+            .check()
+            .expect("each entry with its own fast entry");
+        for (entry, fast, defect) in [
+            ("other", "fill_fast", 1),
+            ("other", "fill", 1),
+            ("fill_fast", "x", 0),
+        ] {
+            assert_eq!(
+                second(entry, fast).check().defect(),
+                Some(Defect::FastEntry(defect)),
+                "{entry} {fast}"
+            );
+        }
     }
 
     #[test]

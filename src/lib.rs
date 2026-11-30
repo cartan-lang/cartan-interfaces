@@ -1232,6 +1232,9 @@ pub struct Stage {
 /// the same values as the stage's own entry, typically without the general
 /// paths that entry keeps for rare frames. The stage's own entry remains
 /// correct for every frame.
+///
+/// Its name is no stage's entry, and stages naming the same fast entry
+/// share their own entry: a name means one function in one role.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastEntry {
     pub entry: String,
@@ -1749,8 +1752,9 @@ pub enum Defect {
     ExtentUnused(u32),
     /// The stage's frame cannot be indexed and counted in u32 words.
     FrameTooLarge(u32),
-    /// A stage's fast entry is unnamed, shares the stage's entry name, or
-    /// tests a word outside the stage's frame.
+    /// A stage's fast entry is unnamed, is some stage's entry, is also the
+    /// fast entry of a stage with another entry, or tests a word outside the
+    /// stage's frame.
     FastEntry(u32),
     /// A stencil has reversed bounds or an invalid source declaration.
     InvalidStencil(StencilRef),
