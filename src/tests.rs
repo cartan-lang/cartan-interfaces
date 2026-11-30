@@ -3159,6 +3159,25 @@ mod unit {
     }
 
     #[test]
+    fn cuda_kernels_take_frames_by_value_where_their_stage_cannot_write_them() {
+        let frame = |words| Frame {
+            slots: Vec::new(),
+            shapes: Vec::new(),
+            window: None,
+            words,
+        };
+        let launched = Stage {
+            extent: Some(cells(4)),
+            ..Stage::default()
+        };
+        assert!(launched.cuda_frame_by_value(&frame(0)));
+        assert!(launched.cuda_frame_by_value(&frame(CUDA_VALUE_FRAME_WORDS)));
+        assert!(!launched.cuda_frame_by_value(&frame(CUDA_VALUE_FRAME_WORDS + 1)));
+        // A stage without an extent may write the shape words it determines.
+        assert!(!Stage::default().cuda_frame_by_value(&frame(2)));
+    }
+
+    #[test]
     fn a_product_test_is_exact_past_every_integer_width() {
         let product = |extents: &[FrameValue], most| FrameTest::Product {
             extents: extents.to_vec(),

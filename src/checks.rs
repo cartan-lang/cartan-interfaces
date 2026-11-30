@@ -1782,6 +1782,16 @@ impl FastEntry {
 }
 
 impl Stage {
+    /// Whether this stage's CUDA kernels take `frame` by value. A stage with
+    /// an extent never writes its frame, so a frame within
+    /// [`CUDA_VALUE_FRAME_WORDS`] is passed as the launch's own parameter, as
+    /// a handwritten kernel passes its arguments. A stage without an extent
+    /// may determine shape words, so it keeps a writable frame in device
+    /// memory.
+    pub fn cuda_frame_by_value(&self, frame: &Frame) -> bool {
+        self.extent.is_some() && frame.words <= CUDA_VALUE_FRAME_WORDS
+    }
+
     /// Derive the launch frame from the unit's shape-field table. The
     /// referenced shapes and the frame's word count must be valid, as
     /// guaranteed by a checked unit.

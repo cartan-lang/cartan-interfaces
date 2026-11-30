@@ -1357,6 +1357,11 @@ pub struct Frame {
     pub words: u32,
 }
 
+/// The most words a CUDA kernel takes by value as its frame: with the
+/// arena pointer, its parameters stay within the 4 KiB every CUDA device
+/// accepts.
+pub const CUDA_VALUE_FRAME_WORDS: u32 = 511;
+
 /// An earlier text operation in a native artifact. Shared operations are stated
 /// once; references never expand them into copied trees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1596,15 +1601,19 @@ pub enum Code {
     /// could refer to in place would remove that wait.
     Metal(String),
     /// CUDA C++ source, in an initial profile. Each stage exports one
-    /// C-linkage kernel under its exact entry name within the prepared unit.
-    /// It returns void and takes two 64-bit device pointers in order. The
-    /// first addresses a launch-private, writable, eight-byte-aligned
-    /// [`Frame`] of little-endian 64-bit words. The second addresses the byte
-    /// arena for the unit-local memory `Memory::Device(0)`. Every storage
-    /// slot belongs to that memory. Region words are unsigned byte offsets
-    /// from the arena base to the assigned region. A live region may start
-    /// at zero. Shape values establish which slots apply, and code may only
-    /// access applicable regions.
+    /// C-linkage kernel under its exact entry name within the prepared unit,
+    /// and so does its fast entry. A kernel returns void and takes two
+    /// parameters in order: its [`Frame`] of little-endian 64-bit words, then
+    /// a 64-bit device pointer to the byte arena for the unit-local memory
+    /// `Memory::Device(0)`. Where [`Stage::cuda_frame_by_value`] holds,
+    /// its kernels take the frame by value: a structure of exactly the
+    /// frame's words, or of one zero word for an empty frame, as the
+    /// launch's own parameter. Otherwise they take a 64-bit device pointer
+    /// to a launch-private, writable, eight-byte-aligned copy of it. Every
+    /// storage slot belongs to the arena's memory. Region words are unsigned
+    /// byte offsets from the arena base to the assigned region. A live
+    /// region may start at zero. Shape values establish which slots apply,
+    /// and code may only access applicable regions.
     ///
     /// When executed, a stage with no extent runs once with exactly one
     /// thread, including scalar setup, measurement and reductions over empty
