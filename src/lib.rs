@@ -1222,6 +1222,96 @@ pub struct Stage {
     /// stage keeps its whole-stage frame and all writes have whole ownership.
     /// An executor without support must refuse the unit before any submission.
     pub window: Option<SlabWindow>,
+    /// A second entry point for this stage, which a runtime may launch in
+    /// place of `entry` for a frame that passes all its tests.
+    pub fast: Option<FastEntry>,
+}
+
+/// A second entry point of a stage, with the same frame and calling
+/// convention. Where every test holds of a launch's frame words, it computes
+/// the same values as the stage's own entry, typically without the general
+/// paths that entry keeps for rare frames. The stage's own entry remains
+/// correct for every frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FastEntry {
+    pub entry: String,
+    pub tests: Vec<FrameTest>,
+}
+
+/// One word of a stage's [`Frame`], or a constant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameValue {
+    Word(u32),
+    Constant(u64),
+}
+
+/// A condition on the words of one launch's frame. An origin is read as a
+/// signed 64-bit value and an extent as an unsigned one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameTest {
+    /// The two values have the same bits.
+    Equal(FrameValue, FrameValue),
+    /// The extent is zero, or every coordinate from `origin + least` through
+    /// `origin + extent - 1 + greatest` is a source Int.
+    IntSpan {
+        origin: FrameValue,
+        extent: FrameValue,
+        least: i32,
+        greatest: i32,
+    },
+    /// The product of the extents is at most `most`.
+    Product { extents: Vec<FrameValue>, most: u64 },
+}
+
+impl FastEntry {
+    /// Whether every test holds of `frame`, the words of one launch laid out
+    /// as [`Stage::frame`] gives them. A word outside the frame fails.
+    pub fn holds(&self, frame: &[u64]) -> bool {
+        let value = |value: &FrameValue| match value {
+            FrameValue::Word(word) => frame.get(*word as usize).copied(),
+            FrameValue::Constant(constant) => Some(*constant),
+        };
+        self.tests.iter().all(|test| match test {
+            FrameTest::Equal(a, b) => matches!((value(a), value(b)), (Some(a), Some(b)) if a == b),
+            FrameTest::IntSpan {
+                origin,
+                extent,
+                least,
+                greatest,
+            } => match (value(origin), value(extent)) {
+                (Some(_), Some(0)) => true,
+                (Some(origin), Some(extent)) => {
+                    let origin = i128::from(origin as i64);
+                    let first = origin + i128::from(*least);
+                    let last = origin + i128::from(extent) - 1 + i128::from(*greatest);
+                    first >= i128::from(i32::MIN) && last <= i128::from(i32::MAX)
+                }
+                _ => false,
+            },
+            FrameTest::Product { extents, most } => extents
+                .iter()
+                .try_fold(1u128, |product, extent| {
+                    Some(product * u128::from(value(extent)?))
+                })
+                .is_some_and(|product| product <= u128::from(*most)),
+        })
+    }
+
+    /// The words the tests read.
+    pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
+        let word = |value: &FrameValue| match value {
+            FrameValue::Word(word) => Some(*word),
+            FrameValue::Constant(_) => None,
+        };
+        self.tests.iter().flat_map(move |test| {
+            let values: Vec<FrameValue> = match test {
+                FrameTest::Equal(a, b) => vec![*a, *b],
+                FrameTest::IntSpan { origin, extent, .. } => vec![*origin, *extent],
+                FrameTest::Product { extents, .. } => extents.clone(),
+            };
+            values.into_iter().filter_map(move |value| word(&value))
+        })
+    }
 }
 
 /// A compiled computation's runtime description.
@@ -1659,6 +1749,9 @@ pub enum Defect {
     ExtentUnused(u32),
     /// The stage's frame cannot be indexed and counted in u32 words.
     FrameTooLarge(u32),
+    /// A stage's fast entry is unnamed, shares the stage's entry name, or
+    /// tests a word outside the stage's frame.
+    FastEntry(u32),
     /// A stencil has reversed bounds or an invalid source declaration.
     InvalidStencil(StencilRef),
     /// A window needs a positive-rank Domain extent and cannot determine shapes.

@@ -2329,9 +2329,17 @@ impl Unit {
                     return Err(Defect::ShapeProducedTwice(*field));
                 }
             }
-            stage
+            let frame = stage
                 .checked_frame(&self.shape_fields)
                 .ok_or(Defect::FrameTooLarge(index))?;
+            if let Some(fast) = &stage.fast {
+                if fast.entry.is_empty()
+                    || fast.entry == stage.entry
+                    || fast.words().any(|word| word >= frame.words)
+                {
+                    return Err(Defect::FastEntry(index));
+                }
+            }
             for slot in &stage.writes {
                 latest_writers[slot.0 as usize] = Some(stage);
             }

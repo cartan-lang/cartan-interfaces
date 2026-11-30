@@ -1883,6 +1883,7 @@ mod unit {
             determines: fields(determines),
             extent: None,
             window: None,
+            fast: None,
         }
     }
 
@@ -3119,6 +3120,72 @@ mod unit {
         assert_eq!(whole.window, None);
         assert!(Unit::default().stencils.is_empty());
         assert!(Stage::default().window.is_none());
+    }
+
+    #[test]
+    fn a_fast_entry_holds_where_its_frame_passes_every_test() {
+        let word = FrameValue::Word;
+        let fast = FastEntry {
+            entry: "fill_fast".into(),
+            tests: vec![
+                FrameTest::Equal(word(0), word(2)),
+                FrameTest::IntSpan {
+                    origin: word(0),
+                    extent: word(1),
+                    least: -1,
+                    greatest: 1,
+                },
+                FrameTest::Product {
+                    extents: vec![word(1), word(3)],
+                    most: 1 << 31,
+                },
+            ],
+        };
+        let at = |origin: i64, extent: u64| [origin as u64, extent, origin as u64, 7];
+        let (least, greatest) = (i64::from(i32::MIN), i64::from(i32::MAX));
+        assert!(fast.holds(&at(-3, 5)));
+        assert!(!fast.holds(&[(-3i64) as u64, 5, (-2i64) as u64, 7]));
+        // The neighbours of the first and last sites must be Ints too.
+        assert!(!fast.holds(&at(greatest - 4, 5)));
+        assert!(fast.holds(&at(greatest - 5, 5)));
+        assert!(!fast.holds(&at(least, 5)));
+        assert!(fast.holds(&at(least + 1, 5)));
+        // An empty axis has no coordinates to move.
+        assert!(fast.holds(&at(least, 0)));
+        // Too many sites, and a frame without a tested word.
+        assert!(!fast.holds(&[0, 1 << 16, 0, 1 << 16]));
+        assert!(!fast.holds(&[0, 5, 0]));
+        assert_eq!(fast.words().collect::<Vec<_>>(), [0, 2, 0, 1, 1, 3]);
+    }
+
+    #[test]
+    fn a_fast_entry_is_named_apart_and_tests_only_its_frame() {
+        let unit = |entry: &str, word| Unit {
+            shape_fields: vec![ShapeField::Domain { rank: 1 }],
+            stages: vec![Stage {
+                entry: "fill".into(),
+                fast: Some(FastEntry {
+                    entry: entry.into(),
+                    tests: vec![FrameTest::Equal(
+                        FrameValue::Word(word),
+                        FrameValue::Constant(0),
+                    )],
+                }),
+                ..stage(&[], &[], &[0])
+            }],
+            ..Unit::default()
+        };
+        // The frame is the two words of the rank-one domain.
+        unit("fill_fast", 1)
+            .check()
+            .expect("a test inside the frame");
+        for (entry, word) in [("fill_fast", 2), ("", 0), ("fill", 0)] {
+            assert_eq!(
+                unit(entry, word).check().defect(),
+                Some(Defect::FastEntry(0)),
+                "{entry} {word}"
+            );
+        }
     }
 
     #[test]
