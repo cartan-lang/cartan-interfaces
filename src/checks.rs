@@ -1298,238 +1298,15 @@ impl Stage {
             let field = shape_fields.get(shape.0 as usize)?;
             words = words.checked_add(field.checked_words()?)?;
         }
-        let mut suffix = None;
-        if let Some(window) = &self.window {
-            let first = words;
-            words = words.checked_add(2)?;
-            let mut starts = Vec::new();
-            let mut seen = HashSet::new();
-            for &stencil in window.reads.iter().flatten() {
-                if seen.insert(stencil) {
-                    starts.push((stencil, words));
-                    words = words.checked_add(1)?;
-                }
-            }
-            suffix = Some(WindowFrame {
-                first,
-                count: first + 1,
-                starts,
-            });
-        }
         Some(Frame {
             slots,
             shapes,
-            window: suffix,
             words,
         })
     }
 }
 
-impl Capacity {
-    /// Prove equality to one domain count times a fixed multiplier. A
-    /// dynamic factor must be the very same domain, exactly once.
-    fn matches_sites(&self, domain: &ShapeEntry, elements: u32) -> bool {
-        let mut dynamic = None;
-        let mut product = 1u64;
-        for factor in &self.0 {
-            match factor {
-                ShapeEntry::Runtime(field) => {
-                    if dynamic.replace(*field).is_some() {
-                        return false;
-                    }
-                }
-                ShapeEntry::Fixed(value) => {
-                    let Some(next) = value.count().and_then(|count| product.checked_mul(count))
-                    else {
-                        return false;
-                    };
-                    product = next;
-                }
-            }
-        }
-        let elements = u64::from(elements);
-        match domain {
-            ShapeEntry::Runtime(field) => dynamic == Some(*field) && product == elements,
-            ShapeEntry::Fixed(value) => {
-                dynamic.is_none()
-                    && value.count().and_then(|sites| sites.checked_mul(elements)) == Some(product)
-            }
-        }
-    }
-}
-
 impl Unit {
-    fn domain_rank(&self, shape: &ShapeEntry) -> Option<usize> {
-        match shape {
-            ShapeEntry::Fixed(ShapeValue::Domain(axes)) => Some(axes.len()),
-            ShapeEntry::Runtime(field) => match self.shape_fields.get(field.0 as usize)? {
-                ShapeField::Domain { rank } => Some(*rank),
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    /// The global domain of a bounded, positive-rank Array port, optionally
-    /// enclosed in an Optional. Other structures cannot be stencil inputs.
-    fn window_domain<'a>(&self, kind: KindRef, shape: &'a [ShapeEntry]) -> Option<&'a ShapeEntry> {
-        let (kind, fields) = match self.kinds.get(kind)? {
-            Kind::Optional(inner) => (self.kinds.get(*inner)?, shape.get(1..)?),
-            other => (other, shape),
-        };
-        match (kind, fields) {
-            (Kind::Array { axes, .. }, [domain])
-                if !axes.is_empty()
-                    && axes
-                        .iter()
-                        .all(|axis| matches!(axis, AxisKind::Closed | AxisKind::Periodic)) =>
-            {
-                Some(domain)
-            }
-            _ => None,
-        }
-    }
-
-    fn stencil_input_domain<'a>(&self, port: &'a InputPort) -> Option<&'a ShapeEntry> {
-        let domain = self.window_domain(port.kind, &port.shape)?;
-        (self.domain_rank(domain)? == 1 || matches!(port.node, Node::State(_))).then_some(domain)
-    }
-
-    fn check_stencil_read(
-        &self,
-        index: u32,
-        stage: &Stage,
-        slot: Slot,
-        stencil: StencilRef,
-        rank: usize,
-        latest_writers: &[Option<&Stage>],
-    ) -> Result<(), Defect> {
-        let mismatch = Defect::StencilRead {
-            stage: index,
-            slot,
-            stencil,
-        };
-        let descriptor = self.stencils.get(stencil.0 as usize).ok_or(mismatch)?;
-        let backing = match self.storage[slot.0 as usize] {
-            Storage::Alias(input) => input,
-            _ => slot,
-        };
-        let at = backing.0 as usize;
-        let (need, domain, port) = match (&descriptor.source, &self.storage[at]) {
-            (StencilSource::Input(input), Storage::Input(need)) => {
-                let port = &self.inputs[*input as usize];
-                if !port.planes.contains(&backing) {
-                    return Err(mismatch);
-                }
-                let domain = self.stencil_input_domain(port).ok_or(mismatch)?;
-                (need, domain, Some(port))
-            }
-            (StencilSource::Scratch { domain, axis }, Storage::Scratch(need)) => {
-                let writer = latest_writers[at].ok_or(mismatch)?;
-                let window = writer.window.as_ref().ok_or(mismatch)?;
-                let by_site = writer
-                    .writes
-                    .iter()
-                    .zip(&window.writes)
-                    .find_map(|(&slot, &ownership)| (slot == backing).then_some(ownership));
-                if writer.extent.as_ref() != Some(domain)
-                    || (*axis == AxisKind::Periodic && stage.extent.as_ref() != Some(domain))
-                    || !matches!(by_site, Some(WriteOwnership::BySite { elements }) if elements.get() == 1)
-                {
-                    return Err(mismatch);
-                }
-                (need, domain, None)
-            }
-            _ => return Err(mismatch),
-        };
-        if self.domain_rank(domain) != Some(rank) {
-            return Err(mismatch);
-        }
-        if !need.capacity.matches_sites(domain, 1) {
-            return Err(Defect::WindowCapacity { stage: index, slot });
-        }
-        // Only an input port can substitute a verified equality for one of
-        // its shape fields.
-        let shape = port.map_or(std::slice::from_ref(domain), |port| port.shape.as_slice());
-        for (at, entry) in shape.iter().enumerate() {
-            let ShapeEntry::Runtime(field) = entry else {
-                continue;
-            };
-            let assumed = port.is_some_and(|port| {
-                port.assumes.iter().any(|assumed| {
-                    assumed.field as usize == at && stage.uses.contains(&assumed.equals)
-                })
-            });
-            if !stage.uses.contains(field) && !assumed {
-                return Err(Defect::GoverningShapeUnused {
-                    stage: index,
-                    field: *field,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn check_window(
-        &self,
-        index: u32,
-        stage: &Stage,
-        window: &SlabWindow,
-        latest_writers: &[Option<&Stage>],
-    ) -> Result<(), Defect> {
-        if stage.reads.len() != window.reads.len() || stage.writes.len() != window.writes.len() {
-            return Err(Defect::WindowArity(index));
-        }
-        let extent = stage.extent.as_ref().ok_or(Defect::WindowExtent(index))?;
-        let rank = self
-            .domain_rank(extent)
-            .filter(|&rank| rank > 0)
-            .ok_or(Defect::WindowExtent(index))?;
-        if !stage.determines.is_empty() {
-            return Err(Defect::WindowExtent(index));
-        }
-        for (&slot, &stencil) in stage.reads.iter().zip(&window.reads) {
-            if let Some(stencil) = stencil {
-                self.check_stencil_read(index, stage, slot, stencil, rank, latest_writers)?;
-            }
-        }
-        let mut seen = HashMap::new();
-        for (&slot, &ownership) in stage.writes.iter().zip(&window.writes) {
-            if let Some(previous) = seen.insert(slot.0, ownership) {
-                if previous != ownership {
-                    return Err(Defect::WindowWriteConflict { stage: index, slot });
-                }
-                continue;
-            }
-            let WriteOwnership::BySite { elements } = ownership else {
-                continue;
-            };
-            let (Storage::Output(need) | Storage::Scratch(need)) = &self.storage[slot.0 as usize]
-            else {
-                return Err(Defect::WritesShared { stage: index, slot });
-            };
-            let defect = Defect::WindowCapacity { stage: index, slot };
-            if !need.capacity.matches_sites(extent, elements.get()) {
-                return Err(defect);
-            }
-            for port in self
-                .outputs
-                .iter()
-                .filter(|port| port.planes.contains(&slot))
-            {
-                let domain = self.window_domain(port.kind, &port.shape).ok_or(defect)?;
-                if elements.get() != 1
-                    || self.domain_rank(domain) != Some(rank)
-                    || (rank > 1 && domain != extent)
-                    || !need.capacity.matches_sites(domain, 1)
-                {
-                    return Err(defect);
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Validate the description's structure and supported representations.
     pub fn check(self) -> Result<Checked, Refusal> {
         match self.well_formed() {
@@ -1710,29 +1487,6 @@ impl Unit {
             owed.extend(applies.filter_map(runtime));
         }
 
-        for (index, stencil) in self.stencils.iter().enumerate() {
-            let defect = Defect::InvalidStencil(StencilRef(index as u32));
-            let valid_source = match &stencil.source {
-                StencilSource::Input(input) => self
-                    .inputs
-                    .get(*input as usize)
-                    .is_some_and(|port| self.stencil_input_domain(port).is_some()),
-                StencilSource::Scratch { domain, axis } => match axis {
-                    AxisKind::Closed => self.domain_rank(domain) == Some(1),
-                    AxisKind::Periodic => self.domain_rank(domain).is_some_and(|rank| rank > 0),
-                    _ => false,
-                },
-            };
-            if stencil.min_offset > stencil.max_offset
-                || stencil
-                    .valid_coordinates
-                    .is_some_and(|bounds| bounds.min > bounds.max)
-                || !valid_source
-            {
-                return Err(defect);
-            }
-        }
-
         // Selections require compatible input kinds and identical layouts.
         for (index, selection) in self.selected.iter().enumerate() {
             let at = PortRef::Selected(index as u32);
@@ -1821,8 +1575,8 @@ impl Unit {
             .map(|stage| stage.entry.as_str())
             .collect();
         let mut fast_entries: HashMap<&str, &str> = HashMap::new();
-        // Track preceding writers for scratch certificates and first provision.
-        let mut latest_writers = vec![None; self.storage.len()];
+        // Track which slots have been written, for first provision.
+        let mut written = vec![false; self.storage.len()];
         for (index, stage) in self.stages.iter().enumerate() {
             let index = index as u32;
             let late = |field: ShapeRef| Defect::ShapeNotYetKnown {
@@ -1891,7 +1645,7 @@ impl Unit {
                     });
                 };
                 // Storage provision consumes capacity dependencies.
-                if latest_writers[slot.0 as usize].is_none() {
+                if !written[slot.0 as usize] {
                     for entry in &need.capacity.0 {
                         match entry {
                             ShapeEntry::Runtime(field) if !produced[field.0 as usize] => {
@@ -1903,9 +1657,6 @@ impl Unit {
                 }
                 // Result writes consume the governing shape values.
                 require_governing_shapes(index, stage, governs[slot.0 as usize].iter().copied())?;
-            }
-            if let Some(window) = &stage.window {
-                self.check_window(index, stage, window, &latest_writers)?;
             }
             for field in &stage.determines {
                 if std::mem::replace(&mut produced[place(field)?], true) {
@@ -1928,7 +1679,7 @@ impl Unit {
                 }
             }
             for slot in &stage.writes {
-                latest_writers[slot.0 as usize] = Some(stage);
+                written[slot.0 as usize] = true;
             }
         }
         match owed.into_iter().find(|field| !produced[field.0 as usize]) {
@@ -2103,7 +1854,7 @@ impl HostCode {
             let defect = HostDefect::Stage {
                 index: index as u32,
             };
-            if stage.reads != reads || stage.extent.is_some() || stage.window.is_some() {
+            if stage.reads != reads || stage.extent.is_some() {
                 return Err(defect);
             }
             let (text, valid) = match operation {
@@ -2182,7 +1933,6 @@ impl HostCode {
             || stage.writes != [output]
             || !stage.determines.is_empty()
             || stage.extent.is_some()
-            || stage.window.is_some()
         {
             return Err(defect);
         }

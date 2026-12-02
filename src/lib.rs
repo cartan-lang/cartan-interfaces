@@ -836,8 +836,7 @@ pub struct Capacity(pub Vec<ShapeEntry>);
 /// request allocations. The runtime derives allocation sizes and supplies a
 /// [`Region`] before the first stage that writes the slot. This operation
 /// consumes exactly the shape values named by the capacity. Capacity describes
-/// the complete logical slot. A window invocation may bind a compact view
-/// as specified by [`SlabWindow`].
+/// the complete logical slot.
 #[derive(Clone, Debug)]
 pub struct Need {
     pub memory: Memory,
@@ -853,12 +852,11 @@ pub struct Need {
 /// Storage assigned to a slot at run time, represented by an allocation base
 /// and a byte offset. A whole allocation has offset zero.
 ///
-/// A region satisfies the slot's alignment and covers its complete capacity
-/// or the local view specified by a [`SlabWindow`]. Code
-/// must access only its assigned regions and may assume neither that a region
-/// starts at its allocation base nor that distinct slots occupy distinct
-/// allocations. Regions for distinct slots do not overlap except through
-/// aliases.
+/// A region satisfies the slot's alignment and covers its complete capacity.
+/// Code must access only its assigned regions and may assume neither that a
+/// region starts at its allocation base nor that distinct slots occupy
+/// distinct allocations. Regions for distinct slots do not overlap except
+/// through aliases.
 ///
 /// Gap: the target-specific representation of a base is unspecified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -969,159 +967,6 @@ pub struct Selection {
     pub otherwise: Option<u32>,
 }
 
-/// Index of a shared read stencil in a unit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct StencilRef(pub u32);
-
-/// Closed interval of mathematical global output coordinates.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoordinateBounds {
-    pub min: i64,
-    pub max: i64,
-}
-
-/// The source of a compact stencil read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StencilSource {
-    /// An input port holding a dense Array on closed or periodic axes,
-    /// possibly inside an Optional. Above rank one, the port must name a
-    /// [State](Node::State).
-    Input(u32),
-    /// A definitely applicable dense scratch Array with a closed rank-one
-    /// domain or a periodic leading axis on a finite domain of positive rank.
-    /// The stage read names the scratch slot. Its latest preceding writer must
-    /// initialize one plane element per site as a checked [by-site
-    /// write](WriteOwnership::BySite) over the stated domain, which also gives
-    /// the slot's capacity. A dynamic domain is among the consumer's
-    /// [uses](Stage::uses).
-    ///
-    /// A periodic scratch read requires the consumer's extent and the writer's
-    /// extent to use the same fixed Domain or runtime shape reference. The
-    /// source's leading axis form determines normalization. The supplier's
-    /// coverage proof includes every applicable hit on the trailing axes.
-    Scratch { domain: ShapeEntry, axis: AxisKind },
-}
-
-/// A supplier's coverage proof for a dense Array read in a [slab](SlabWindow).
-/// At each certified leading output coordinate `x`, normalize the
-/// mathematical interval from `x + min_offset` through `x + max_offset`
-/// against the actual leading source axis. The resulting rows, with all
-/// trailing axes, cover every applicable hit after the emitted index
-/// arithmetic and normalization, including composed loads through the
-/// participating planes. This proof does not specify the source arithmetic
-/// width.
-///
-/// Combining load proofs takes the union's offset hull and intersects their
-/// coordinate intervals, treating an unconditional proof as universal. An
-/// empty intersection requires a complete read. A supplier may instead
-/// prove a stronger combined certificate directly.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Stencil {
-    pub source: StencilSource,
-    pub min_offset: i32,
-    pub max_offset: i32,
-    /// `None` certifies every global leading output coordinate in an
-    /// admitted binding. `Some` limits the proof to this inclusive interval.
-    pub valid_coordinates: Option<CoordinateBounds>,
-}
-
-/// The logical elements each site of a window entry may write in a slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WriteOwnership {
-    /// Arbitrary positions in the complete slot. Even one such write requires
-    /// one invocation over the complete extent, with complete writable slots.
-    Whole,
-    /// Site `g` owns and initializes elements `g*k..(g+1)*k`, with
-    /// `k = elements`. Capacity is exactly the global site count times `k`.
-    /// A published plane must belong to an Array on closed or periodic axes,
-    /// possibly inside an outer Optional, with one plane element per site.
-    /// Above rank one its Domain must use the stage's exact fixed axes or
-    /// the same runtime shape reference. Other published structures can
-    /// use whole writes.
-    BySite { elements: core::num::NonZeroU32 },
-}
-
-/// A window of a dense finite Domain of positive rank. A slab spans one
-/// interval of the leading axis and all of every trailing axis. The
-/// global Domain stays intact. Sites use flat ordinals, last axis fastest.
-/// A zero extent on any axis makes the Domain empty before any products
-/// are taken.
-/// For a leading interval `a..b` and trailing extent product `r`, the
-/// frame's first and count are `a*r` and `(b-a)*r`. At rank one, `r=1`.
-/// The runtime checks that the interval fits the leading axis and that
-/// all element and byte arithmetic fits the target's address width and
-/// alignment requirements. An empty slab needs no invocation. An
-/// applicable empty plane retains its backing identity.
-///
-/// On a valid slab, every site produces the same data as whole execution
-/// at that ordinal with the same captured contents. Each local site `t`
-/// uses global ordinal `first+t` and writes its [by-site elements](WriteOwnership::BySite)
-/// starting at local `t*k` for the declared `k` elements per site.
-/// Disjoint slabs cover every applicable
-/// published site exactly once. Independent invocations may compute
-/// overlapping ordinals of private Scratch in separate writable regions.
-/// A private reader receives the contents that whole execution of the
-/// preceding writers would have supplied. A [whole-slot write](WriteOwnership::Whole)
-/// requires a complete invocation. The entry determines no shapes.
-///
-/// The supplier qualifies coordinate arithmetic for all participating
-/// read sources and outputs. Source arithmetic precedes normalization
-/// against each actual source axis. A closed miss or empty source keeps
-/// its language meaning. For a hit, normalize periodic axes independently
-/// before flattening. Compact source and launch ranks agree. A compact
-/// input binding also requires matching origins and extents on all axes.
-/// Above rank one, it requires matching closed or periodic forms as well.
-/// Otherwise bind the complete source within that same coordinate profile.
-/// A certified closed rank-one scratch read may compact across
-/// same-origin domains of different extents. Clip its mathematical read
-/// interval to the actual source. A periodic scratch read uses the
-/// [shared Domain](StencilSource::Scratch) of its writer and consumer.
-///
-/// A compact read packs full rows. A leading periodic seam can split
-/// those rows into two source spans in traversal order. Clip a closed
-/// leading read interval to its axis. For a periodic interval, wrap
-/// against the global leading extent and use the complete view when
-/// the interval covers every row. With flat source
-/// start `s`, complete source site count `e`, and flattened normalized hit
-/// `g`, the bound ordinal is `g-s` or, for a wrapped span with `g<s`,
-/// `e-(s-g)`. The binder establishes that each reachable hit is in the
-/// packed view. Complete and empty views start at zero. All applicable
-/// planes sharing a stencil bind the same logical view with their own
-/// region, stride and alignment. Aliases refer to the same backing plane.
-/// If a use requires a complete view,
-/// widen every applicable plane sharing its stencil and every other use
-/// of the same canonical plane to a consistent complete view. Each binding
-/// must supply the captured contents required through that slot and retain
-/// them until the invocation retires.
-///
-/// Binding resolves demand and Optional presence first. For each applicable
-/// stencil of a nonempty slab, compute the mathematical global leading
-/// output endpoints `origin + a` and `origin + b - 1` with checked widened
-/// arithmetic. Compact binding requires both endpoints to satisfy the
-/// stencil's coordinate certificate. Otherwise bind the complete source at
-/// start zero, with the same widening for shared planes and aliases. A
-/// window binder must honor the certificate or supply complete views even
-/// though the certificate occupies no frame words.
-///
-/// A stencil entry consumes a port's dynamic domain and any enclosing
-/// presence, either directly or through a verified shape assumption.
-/// Inapplicable port reads use zero words without accessing storage.
-/// A scratch stencil requires valid backing from the latest preceding writer
-/// and an available domain matching that writer's domain, even for a
-/// complete binding. If either fails, refuse the binding before submitting
-/// the consumer.
-#[derive(Clone, Debug)]
-pub struct SlabWindow {
-    /// One item per stage read. `None` supplies a contiguous complete slot
-    /// from ordinal zero, including previously partitioned scratch. A
-    /// port stencil reads one of its input port's planes directly or by
-    /// alias. A scratch stencil reads the named scratch slot.
-    pub reads: Vec<Option<StencilRef>>,
-    /// One discipline per stage write, including scratch. Repeated entries
-    /// for a slot must agree.
-    pub writes: Vec<WriteOwnership>,
-}
-
 /// A compiled entry point. Each invocation is one launch. A stage is the sole
 /// execution boundary in this contract: the runtime launches it, and it runs
 /// to completion without calling the runtime.
@@ -1133,9 +978,9 @@ pub struct SlabWindow {
 ///
 /// Launching consecutive stages need not require additional runtime work.
 /// A slot's logical capacity becomes available before it is first written.
-/// Each invocation must have its valid local reads, writable regions and
-/// shape values. Transfers and overlapping physical accesses preserve stage
-/// order. Computations that fit in one launch may, but need not, form one stage.
+/// Each invocation must have its valid reads, writable regions and shape
+/// values. Transfers and overlapping physical accesses preserve stage order.
+/// Computations that fit in one launch may, but need not, form one stage.
 ///
 /// A stage consumes only values produced by bound inputs or earlier stages.
 /// This rule applies equally to storage contents and shape values.
@@ -1204,10 +1049,6 @@ pub struct Stage {
     /// launch with no sites, as for a stage that only determines shape values.
     /// A shape value named here is also among `uses`.
     pub extent: Option<ShapeEntry>,
-    /// Opt in to the slab window calling convention. With `None` the
-    /// stage keeps its whole-stage frame and all writes have whole ownership.
-    /// An executor without support must refuse the unit before any submission.
-    pub window: Option<SlabWindow>,
     /// A second entry point for this stage, which a runtime may launch in
     /// place of `entry` for a frame that passes all its tests.
     pub fast: Option<FastEntry>,
@@ -1269,12 +1110,7 @@ pub enum FrameTest {
 /// and from those currently covered by storage. A port's domain always
 /// denotes the value's domain.
 ///
-/// [`SlabWindow`] describes compact contiguous or periodic views for
-/// dense finite work partitioned along the leading axis. A whole-stage
-/// read binds the complete contiguous slot starting at ordinal zero,
-/// including after split writes.
-///
-/// Gap: other partial-domain profiles.
+/// Gap: partial-domain profiles.
 ///
 /// Scalar results, Array fills, multi-stage updates and fused kernels use the
 /// same description, differing only in ports, slots and stages. Update and
@@ -1295,8 +1131,6 @@ pub struct Unit {
     pub storage: Vec<Storage>,
     /// Unique declarations of shape values not fixed at compile time.
     pub shape_fields: Vec<ShapeField>,
-    /// Read stencils shared by stages and planes.
-    pub stencils: Vec<Stencil>,
     /// Stages in a valid execution order.
     pub stages: Vec<Stage>,
 }
@@ -1308,21 +1142,11 @@ pub enum Target {
     Cuda,
 }
 
-/// Word indices in a window entry's frame suffix. The runtime supplies
-/// flat output first ordinal and count, then the flat packed start ordinal
-/// for each distinct read stencil in first read-occurrence order.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WindowFrame {
-    pub first: u32,
-    pub count: u32,
-    pub starts: Vec<(StencilRef, u32)>,
-}
-
 /// A stage's launch arguments as a sequence of words: regions followed by
-/// shape values and, for a window entry, its [`WindowFrame`] suffix.
-/// [`Stage::frame`] derives this sequence for both supplier and runtime.
+/// shape values. [`Stage::frame`] derives this sequence for both supplier
+/// and runtime.
 ///
-/// Prefix words appear in read-slot order, write-slot order, consumed-shape order
+/// Words appear in read-slot order, write-slot order, consumed-shape order
 /// and produced-shape order. Each slot occupies one word locating its region.
 /// Presence occupies one word, either 0 or 1; length occupies one word; a
 /// domain occupies two words per axis, origin followed by extent.
@@ -1337,8 +1161,6 @@ pub struct Frame {
     pub slots: Vec<Slot>,
     /// Shape references and their starting word indices, in frame order.
     pub shapes: Vec<(ShapeRef, u32)>,
-    /// Suffix indices for a window entry.
-    pub window: Option<WindowFrame>,
     /// The frame's word count.
     pub words: u32,
 }
@@ -1546,9 +1368,8 @@ pub enum Code {
     /// that memory. A region may lie at offset zero: code learns which slots
     /// apply from shape values, never by testing a region word.
     ///
-    /// A stage with an extent is still one call: the function visits every
-    /// site of the supplied window or, for a whole-stage entry, the entire
-    /// extent itself.
+    /// A stage with an extent is still one call: the function itself visits
+    /// every site of the extent.
     Wasm(Vec<u8>),
     /// Metal Shading Language source, compiled by the runtime with fast
     /// math disabled, so that each operation is done as written. Its native
@@ -1571,8 +1392,7 @@ pub enum Code {
     /// whose position lies outside the extent does nothing, so a runtime may
     /// round the grid up. A stage with no extent is dispatched with one
     /// thread. How threads are grouped is the runtime's choice, and a kernel
-    /// does not depend on it. For a window entry the first dimension covers
-    /// its local count, and each local position is bounded by that count.
+    /// does not depend on it.
     ///
     /// A stage that determines shape values writes them into its frame, where
     /// the runtime reads them once the stage has completed. Scalars are those
@@ -1610,13 +1430,11 @@ pub enum Code {
     /// by selecting or aliasing existing storage requires no kernel or
     /// allocation of its own.
     ///
-    /// A whole-stage entry visits a nonempty extent in full in one launch.
-    /// Whole-stage entries admit lengths and positive-rank domains.
+    /// A stage visits a nonempty extent in full in one launch. Its extent is
+    /// a length or a positive-rank domain.
     /// The logical grid follows [`ShapeValue::launch_dimensions`]: x is the
     /// last axis, y the preceding axis, and z spans the remaining axes in
-    /// row-major order. A window entry uses
-    /// only x and the local count as its grid-stride bound, regardless of
-    /// logical rank. Each site executes exactly once. Different sites
+    /// row-major order. Each site executes exactly once. Different sites
     /// write disjoint bytes. Unused block and grid dimensions are one.
     /// Any legal positive physical dimensions on the active axes must cover
     /// the assigned sites, including a grid smaller than the extent and
@@ -1702,30 +1520,6 @@ pub enum Defect {
     /// fast entry of a stage with another entry, or tests a word outside the
     /// stage's frame.
     FastEntry(u32),
-    /// A stencil has reversed bounds or an invalid source declaration.
-    InvalidStencil(StencilRef),
-    /// A window needs a positive-rank Domain extent and cannot determine shapes.
-    WindowExtent(u32),
-    /// Window read and write lists must correspond to the stage's lists.
-    WindowArity(u32),
-    /// The stencil reference is missing, or the slot or its producer does
-    /// not match the declared source.
-    StencilRead {
-        stage: u32,
-        slot: Slot,
-        stencil: StencilRef,
-    },
-    /// The declared access does not agree with the slot's logical capacity
-    /// or its published Array plane's domain.
-    WindowCapacity {
-        stage: u32,
-        slot: Slot,
-    },
-    /// Repeated entries give a writable slot different ownership.
-    WindowWriteConflict {
-        stage: u32,
-        slot: Slot,
-    },
     /// A stage with an extent lists a slot among both its reads and its
     /// writes, so one site could read what the stage writes at another.
     ReadsWhatItWrites {
