@@ -1929,6 +1929,633 @@ mod unit {
         let empty = outcome(cells(0), vec![stage(&[0], &[], &[])]);
         assert!(empty.check().is_ok());
     }
+
+    /// Site descriptions checked against the units they restate.
+    mod sites {
+        use super::*;
+
+        fn read(field: u32, leaf: u32, offset: &[i64], miss: Option<u64>) -> Operand {
+            Operand::Read {
+                field,
+                leaf: Leaf(leaf),
+                offset: offset.to_vec(),
+                miss,
+            }
+        }
+
+        fn yields(field: u32, leaves: std::ops::Range<u32>) -> Vec<SiteResult> {
+            let result = |leaf| SiteResult {
+                field,
+                leaf: Leaf(leaf),
+            };
+            leaves.map(result).collect()
+        }
+
+        fn map(
+            entry: &str,
+            over: u32,
+            operands: Vec<Operand>,
+            results: Vec<SiteResult>,
+        ) -> SiteMap {
+            SiteMap {
+                entry: entry.into(),
+                over,
+                operands,
+                results,
+            }
+        }
+
+        fn sites(fields: Vec<SiteField>, maps: Vec<SiteMap>) -> Sites {
+            Sites {
+                fields,
+                maps,
+                uses: Vec::new(),
+                tests: Vec::new(),
+            }
+        }
+
+        fn emitted(unit: Unit, code: Code) -> Emitted {
+            let unit = unit.check().expect("a well-formed unit");
+            Emitted { unit, code }
+        }
+
+        fn check(unit: Unit, sites: Sites) -> Result<(), SiteDefect> {
+            let emitted = emitted(unit, Code::Wasm(Vec::new()));
+            EmittedSites::new(emitted, sites, SiteCode::Wasm(Vec::new())).map(|_| ())
+        }
+
+        /// A stage named `step` that reads the slots given and writes the
+        /// others, over `extent`.
+        fn step(reads: &[u32], writes: &[u32], extent: ShapeEntry) -> Stage {
+            Stage {
+                entry: "step".into(),
+                reads: reads.iter().map(|slot| Slot(*slot)).collect(),
+                extent: Some(extent),
+                ..stage(writes, &[0], &[])
+            }
+        }
+
+        /// One Array of Reals computed from another on a two-dimensional
+        /// periodic domain that the input supplies, as shape value 0. The
+        /// output has the domain given.
+        fn stencil(domain: ShapeEntry) -> Unit {
+            let mut tables = Tables::default();
+            let real = tables.kinds.fiber(Fiber::Real);
+            let field = tables.kinds.define(Kind::Array {
+                element: real,
+                axes: vec![AxisKind::Periodic; 2],
+            });
+            let scalar = tables.layouts.define(Layout::Scalar(Scalar::F64));
+            let layout = tables.layouts.define(Layout::Array(scalar));
+            let input = tables.port(field, layout, vec![at(0)], &[0]);
+            let output = tables.port(field, layout, vec![domain.clone()], &[1]);
+            Unit {
+                inputs: vec![input],
+                outputs: vec![output],
+                storage: vec![
+                    Storage::Input(need(8, vec![at(0)])),
+                    Storage::Output(need(8, vec![domain.clone()])),
+                ],
+                shape_fields: vec![ShapeField::Domain { rank: 2 }],
+                stages: vec![step(&[0], &[1], domain)],
+                ..tables.unit()
+            }
+        }
+
+        /// The stencil's five-point Laplacian: one map reading the input at
+        /// the site and its four neighbours, assuming its site count fits a
+        /// signed 32-bit integer.
+        fn laplacian() -> Sites {
+            let neighbours: [&[i64]; 5] = [&[0, 0], &[1, 0], &[-1, 0], &[0, 1], &[0, -1]];
+            let operands = neighbours.map(|offset| read(0, 0, offset, None));
+            let fields = vec![SiteField::Input(0), SiteField::Output(0)];
+            let maps = vec![map("laplacian", 1, operands.to_vec(), yields(1, 0..1))];
+            Sites {
+                uses: vec![at(0)],
+                tests: vec![FrameTest::Product {
+                    extents: vec![FrameValue::Word(1), FrameValue::Word(3)],
+                    most: i32::MAX as u64,
+                }],
+                ..sites(fields, maps)
+            }
+        }
+
+        /// One Array of a Product of five Reals computed from another on a
+        /// closed one-dimensional domain, each component in its own plane,
+        /// with the Product and its layout.
+        fn sweep() -> (Unit, FiberRef, LayoutRef) {
+            let mut tables = Tables::default();
+            let real = tables.kinds.fiber(Fiber::Real);
+            let members = ["d", "px", "py", "pz", "e"].map(|name| (name.to_string(), real));
+            let state = tables.kinds.fiber(Fiber::Product(members.to_vec()));
+            let field = tables.kinds.define(Kind::Array {
+                element: state,
+                axes: vec![AxisKind::Closed],
+            });
+            let scalar = tables.layouts.define(Layout::Scalar(Scalar::F64));
+            let planar = tables.layouts.define(Layout::Repeat {
+                part: scalar,
+                count: 5,
+                plane_step: 1,
+                offset_step: 0,
+            });
+            let layout = tables.layouts.define(Layout::Array(planar));
+            let input = tables.port(field, layout, vec![at(0)], &[0, 1, 2, 3, 4]);
+            let output = tables.port(field, layout, vec![at(0)], &[5, 6, 7, 8, 9]);
+            let mut storage = vec![Storage::Input(need(8, vec![at(0)])); 5];
+            storage.extend(vec![Storage::Output(need(8, vec![at(0)])); 5]);
+            let unit = Unit {
+                inputs: vec![input],
+                outputs: vec![output],
+                storage,
+                shape_fields: vec![ShapeField::Domain { rank: 1 }],
+                stages: vec![step(&[0, 1, 2, 3, 4], &[5, 6, 7, 8, 9], at(0))],
+                ..tables.unit()
+            };
+            (unit, state, planar)
+        }
+
+        /// The sweep as two maps: one yields a flux of every component at
+        /// each cell's left face into scratch, and one updates each cell
+        /// from the fluxes at its two faces. Reads past either end of the
+        /// closed axis miss as zero.
+        fn fluxes(state: FiberRef, planar: LayoutRef) -> Sites {
+            let scratch = SiteField::Scratch {
+                element: state,
+                layout: planar,
+                domain: 0,
+            };
+            let faces =
+                (0..5).flat_map(|leaf| [read(0, leaf, &[-1], Some(0)), read(0, leaf, &[0], None)]);
+            let cells = (0..5).flat_map(|leaf| {
+                [
+                    read(2, leaf, &[0], None),
+                    read(2, leaf, &[1], Some(0)),
+                    read(0, leaf, &[0], None),
+                ]
+            });
+            let fields = vec![SiteField::Input(0), SiteField::Output(0), scratch];
+            let maps = vec![
+                map("faces", 2, faces.collect(), yields(2, 0..5)),
+                map("cells", 1, cells.collect(), yields(1, 0..5)),
+            ];
+            sites(fields, maps)
+        }
+
+        /// An Array of binary32 Reals computed from Arrays of Bools, Ints,
+        /// binary32 Reals and a Sum, all on one closed domain, and one map
+        /// that reads each leaf with a miss value.
+        fn mixed() -> (Unit, Sites) {
+            let mut tables = Tables::default();
+            let (flags, flag) = tables.array(Fiber::Bool, Scalar::I32);
+            let (counts, count) = tables.array(Fiber::Int, Scalar::I32);
+            let (reals, real) = tables.array(Fiber::Real, Scalar::F32);
+            let element = tables.kinds.fiber(Fiber::Real);
+            let variants = vec![("none".into(), None), ("some".into(), Some(element))];
+            let element = tables.kinds.fiber(Fiber::Sum(variants));
+            let options = tables.kinds.define(Kind::Array {
+                element,
+                axes: vec![AxisKind::Closed],
+            });
+            let tag = tables.layouts.define(Layout::Scalar(Scalar::I32));
+            let value = tables.layouts.define(Layout::Scalar(Scalar::F32));
+            let sum = tables
+                .layouts
+                .define(Layout::Group(vec![part(tag, 0, 0), part(value, 0, 4)]));
+            let option = tables.layouts.define(Layout::Array(sum));
+            let ports = [
+                (flags, flag),
+                (counts, count),
+                (reals, real),
+                (options, option),
+            ];
+            let inputs = ports.iter().zip(0..);
+            let inputs = inputs
+                .map(|((kind, layout), slot)| tables.port(*kind, *layout, vec![at(0)], &[slot]));
+            let mut storage = vec![Storage::Input(need(4, vec![at(0)])); 3];
+            storage.push(Storage::Input(need(8, vec![at(0)])));
+            storage.push(Storage::Output(need(4, vec![at(0)])));
+            let unit = Unit {
+                inputs: inputs.collect(),
+                outputs: vec![tables.port(reals, real, vec![at(0)], &[4])],
+                storage,
+                shape_fields: vec![ShapeField::Domain { rank: 1 }],
+                stages: vec![step(&[0, 1, 2, 3], &[4], at(0))],
+                ..tables.unit()
+            };
+            let operands = vec![
+                read(0, 0, &[1], Some(1)),
+                read(1, 0, &[1], Some(2)),
+                read(2, 0, &[1], Some(0x7fc0_0000)),
+                read(3, 0, &[1], Some(1)),
+                read(3, 1, &[1], Some(0)),
+            ];
+            let fields = (0..4).map(SiteField::Input).chain([SiteField::Output(0)]);
+            let maps = vec![map("mixed", 4, operands, yields(4, 0..1))];
+            (unit, sites(fields.collect(), maps))
+        }
+
+        /// One Array of Reals filled over a domain that a first stage
+        /// determines. With `assumes`, the input assumes its domain equals
+        /// that one.
+        fn measured(assumes: bool) -> Unit {
+            let mut tables = Tables::default();
+            let (array, layout) = tables.reals();
+            let mut input: InputPort = tables.port(array, layout, vec![at(0)], &[0]);
+            if assumes {
+                input.assumes.push(Assumed {
+                    field: 0,
+                    equals: ShapeRef(1),
+                });
+            }
+            let fill = Stage {
+                entry: "fill".into(),
+                reads: vec![Slot(0)],
+                ..stage(&[1], &[1], &[])
+            };
+            Unit {
+                inputs: vec![input],
+                outputs: vec![tables.port(array, layout, vec![at(1)], &[1])],
+                storage: vec![
+                    Storage::Input(need(8, vec![at(0)])),
+                    Storage::Output(need(8, vec![at(1)])),
+                ],
+                shape_fields: vec![ShapeField::Domain { rank: 1 }; 2],
+                stages: vec![stage(&[], &[], &[1]), fill],
+                ..tables.unit()
+            }
+        }
+
+        fn copy() -> Sites {
+            let fields = vec![SiteField::Input(0), SiteField::Output(0)];
+            let copy = map("copy", 1, vec![read(0, 0, &[0], None)], yields(1, 0..1));
+            sites(fields, vec![copy])
+        }
+
+        #[test]
+        fn one_map_restates_a_stencil_and_is_kept_with_its_unit() {
+            let unit = emitted(stencil(at(0)), Code::Wasm(vec![0, 97]));
+            let code = SiteCode::Wasm(vec![0, 97, 115]);
+            let kept = EmittedSites::new(unit, laplacian(), code.clone()).expect("consistent");
+            assert_eq!(kept.sites(), &laplacian());
+            assert_eq!(kept.code(), &code);
+            assert!(matches!(&kept.emitted().code, Code::Wasm(bytes) if bytes == &[0, 97]));
+            assert_eq!(kept.emitted().unit.unit().stages[0].entry, "step");
+        }
+
+        #[test]
+        fn two_maps_pass_five_components_through_scratch() {
+            let (unit, state, planar) = sweep();
+            let unit = emitted(unit, Code::Metal(String::new()));
+            let code = SiteCode::Metal(String::new());
+            assert!(EmittedSites::new(unit, fluxes(state, planar), code).is_ok());
+        }
+
+        #[test]
+        fn a_scalar_operand_reads_an_input_whose_kind_is_a_fiber() {
+            let mut unit = stencil(at(0));
+            let real = unit.kinds.fiber(Fiber::Real);
+            let coefficient = unit.kinds.define(Kind::Fiber(real));
+            let scalar = unit.layouts.define(Layout::Scalar(Scalar::F64));
+            unit.inputs.push(InputPort {
+                node: NODE,
+                kind: coefficient,
+                layout: scalar,
+                shape: Vec::new(),
+                planes: vec![Slot(2)],
+                assumes: Vec::new(),
+            });
+            unit.storage.push(Storage::Input(need(8, Vec::new())));
+            let with = |operand| {
+                let mut sites = laplacian();
+                sites.maps[0].operands.push(operand);
+                sites
+            };
+            let scalar = |input, leaf| Operand::Scalar {
+                input,
+                leaf: Leaf(leaf),
+            };
+            assert_eq!(check(unit.clone(), with(scalar(1, 0))), Ok(()));
+            // An Array input, and a leaf a Real does not have.
+            let unknown = Err(SiteDefect::Unknown { map: 0 });
+            assert_eq!(check(unit.clone(), with(scalar(0, 0))), unknown);
+            assert_eq!(check(unit.clone(), with(scalar(1, 1))), unknown);
+            // A fiber input is not a field.
+            let mut sites = with(scalar(1, 0));
+            sites.fields.push(SiteField::Input(1));
+            assert_eq!(check(unit, sites), Err(SiteDefect::Field(2)));
+        }
+
+        #[test]
+        fn site_code_is_for_the_target_of_the_units_code() {
+            let refused = |code: Code, sites: SiteCode| {
+                let unit = emitted(stencil(at(0)), code);
+                EmittedSites::new(unit, laplacian(), sites).err()
+            };
+            let target = Some(SiteDefect::Target);
+            assert_eq!(
+                refused(Code::Wasm(Vec::new()), SiteCode::Metal(String::new())),
+                target
+            );
+            assert_eq!(
+                refused(Code::Metal(String::new()), SiteCode::Cuda(String::new())),
+                target
+            );
+            // Host code has no site description.
+            let host = Code::Host(HostCode::default());
+            assert_eq!(refused(host, SiteCode::Wasm(Vec::new())), target);
+        }
+
+        #[test]
+        fn a_unit_that_selects_an_input_has_no_description_even_an_empty_one() {
+            let mut tables = Tables::default();
+            let (array, layout) = tables.reals();
+            let unit = Unit {
+                inputs: vec![tables.port(array, layout, vec![at(0)], &[0])],
+                selected: vec![Selection {
+                    demand: STATE,
+                    kind: array,
+                    condition: None,
+                    first: 0,
+                    otherwise: None,
+                }],
+                storage: vec![Storage::Input(need(8, vec![at(0)]))],
+                shape_fields: vec![ShapeField::Domain { rank: 1 }],
+                ..tables.unit()
+            };
+            let empty = sites(Vec::new(), Vec::new());
+            assert_eq!(check(unit, empty), Err(SiteDefect::Selected));
+        }
+
+        #[test]
+        fn an_input_may_not_assume_a_shape_a_stage_determines() {
+            let refused = check(measured(true), copy());
+            assert_eq!(refused, Err(SiteDefect::Assumes { input: 0 }));
+        }
+
+        #[test]
+        fn a_field_is_a_port_holding_an_array_with_bounded_axes() {
+            let mut sites = laplacian();
+            sites.fields[0] = SiteField::Input(3);
+            assert_eq!(check(stencil(at(0)), sites), Err(SiteDefect::Field(0)));
+        }
+
+        #[test]
+        fn a_port_is_named_by_one_field() {
+            let mut sites = laplacian();
+            sites.fields.push(SiteField::Input(0));
+            assert_eq!(check(stencil(at(0)), sites), Err(SiteDefect::Repeated(2)));
+        }
+
+        #[test]
+        fn scratch_has_an_earlier_fields_domain_and_a_fiber_in_a_fitting_layout() {
+            let (unit, state, planar) = sweep();
+            let scratch = |element, layout, domain| {
+                let mut sites = fluxes(state, planar);
+                sites.fields[2] = SiteField::Scratch {
+                    element,
+                    layout,
+                    domain,
+                };
+                sites
+            };
+            let refused = Err(SiteDefect::Scratch(2));
+            assert_eq!(check(unit.clone(), scratch(state, planar, 2)), refused);
+            assert_eq!(
+                check(unit.clone(), scratch(FiberRef(9), planar, 0)),
+                refused
+            );
+            // The Array's own layout, not its element's.
+            let array = LayoutRef(planar.0 + 1);
+            assert_eq!(check(unit.clone(), scratch(state, array, 0)), refused);
+
+            // A fiber with more scalars than a leaf can number: two Products
+            // of two Products of two Vectors of 2^29 - 1 Complex values.
+            let mut unit = unit;
+            let (kinds, layouts) = (&mut unit.kinds, &mut unit.layouts);
+            let mut fiber = kinds.fiber(Fiber::Vector {
+                over: Field::Complex,
+                count: (1 << 29) - 1,
+            });
+            let real = layouts.define(Layout::Scalar(Scalar::F32));
+            let complex = layouts.define(Layout::Repeat {
+                part: real,
+                count: 2,
+                plane_step: 0,
+                offset_step: 4,
+            });
+            let mut layout = layouts.define(Layout::Repeat {
+                part: complex,
+                count: (1 << 29) - 1,
+                plane_step: 0,
+                offset_step: 8,
+            });
+            for planes in [1, 2, 4] {
+                fiber = kinds.fiber(Fiber::Product(vec![
+                    ("a".into(), fiber),
+                    ("b".into(), fiber),
+                ]));
+                let parts = vec![part(layout, 0, 0), part(layout, planes, 0)];
+                layout = layouts.define(Layout::Group(parts));
+            }
+            let whole = kinds.define(Kind::Fiber(fiber));
+            assert_eq!(
+                kinds.scalar_counts()[whole.0 as usize],
+                Some((1 << 33) - 16)
+            );
+            assert_eq!(check(unit, scratch(fiber, layout, 0)), refused);
+        }
+
+        #[test]
+        fn an_output_whose_domain_a_stage_determines_has_no_description() {
+            let refused = check(measured(false), copy());
+            assert_eq!(refused, Err(SiteDefect::Unresolved(1)));
+        }
+
+        #[test]
+        fn every_output_of_the_unit_is_a_field() {
+            let mut sites = laplacian();
+            sites.fields.pop();
+            assert_eq!(check(stencil(at(0)), sites), Err(SiteDefect::Outputs));
+        }
+
+        #[test]
+        fn the_tests_use_shape_values_an_input_supplies() {
+            let mut unit = stencil(at(0));
+            unit.shape_fields.push(ShapeField::Length);
+            unit.stages.push(stage(&[], &[], &[1]));
+            let using = |uses| Sites {
+                uses,
+                ..laplacian()
+            };
+            assert_eq!(check(unit.clone(), using(vec![at(0)])), Ok(()));
+            // A value a stage determines, and one the unit does not have.
+            let refused = Err(SiteDefect::Use(1));
+            assert_eq!(check(unit.clone(), using(vec![at(0), at(1)])), refused);
+            assert_eq!(check(unit, using(vec![at(0), at(2)])), refused);
+        }
+
+        #[test]
+        fn a_test_reads_only_the_words_its_uses_make() {
+            // The input's domain makes four words, a fixed domain of one
+            // axis two more.
+            let fixed = ShapeEntry::Fixed(ShapeValue::Domain(vec![Axis {
+                origin: 0,
+                extent: 8,
+            }]));
+            let reading = |word| {
+                let mut sites = laplacian();
+                sites.uses.push(fixed.clone());
+                let test = FrameTest::Equal(FrameValue::Word(word), FrameValue::Constant(8));
+                sites.tests.push(test);
+                sites
+            };
+            assert_eq!(check(stencil(at(0)), reading(5)), Ok(()));
+            assert_eq!(check(stencil(at(0)), reading(6)), Err(SiteDefect::Test(1)));
+        }
+
+        #[test]
+        fn a_map_entry_names_one_function_in_one_role() {
+            let mut unit = stencil(at(0));
+            unit.stages[0].fast = Some(FastEntry {
+                entry: "step_fast".into(),
+                tests: Vec::new(),
+            });
+            let named = |entry: &str| {
+                let mut sites = laplacian();
+                sites.maps[0].entry = entry.into();
+                check(unit.clone(), sites)
+            };
+            let refused = Err(SiteDefect::Entry { map: 0 });
+            assert_eq!(named("step"), refused);
+            assert_eq!(named("step_fast"), refused);
+            // An empty name would admit every other name in the code.
+            assert_eq!(named(""), refused);
+            let (unit, state, planar) = sweep();
+            let mut sites = fluxes(state, planar);
+            sites.maps[1].entry = "faces".into();
+            assert_eq!(check(unit, sites), Err(SiteDefect::Entry { map: 1 }));
+        }
+
+        #[test]
+        fn a_map_names_only_fields_and_leaves_that_exist() {
+            let changed = |change: fn(&mut SiteMap)| {
+                let mut sites = laplacian();
+                change(&mut sites.maps[0]);
+                check(stencil(at(0)), sites)
+            };
+            let refused = Err(SiteDefect::Unknown { map: 0 });
+            assert_eq!(changed(|map| map.over = 2), refused);
+            assert_eq!(
+                changed(|map| map.operands[4] = read(0, 1, &[0, 0], None)),
+                refused
+            );
+            assert_eq!(changed(|map| map.results[0].field = 2), refused);
+        }
+
+        #[test]
+        fn a_read_has_one_offset_for_each_axis() {
+            let mut sites = laplacian();
+            sites.maps[0].operands[2] = read(0, 0, &[-1], None);
+            let refused = Err(SiteDefect::Rank { map: 0, operand: 2 });
+            assert_eq!(check(stencil(at(0)), sites), refused);
+        }
+
+        #[test]
+        fn a_miss_is_a_value_of_its_leaf() {
+            let (unit, accepted) = mixed();
+            let missing = |operand: usize, bits| {
+                let mut sites = accepted.clone();
+                let Operand::Read { miss, .. } = &mut sites.maps[0].operands[operand] else {
+                    unreachable!("every operand reads");
+                };
+                *miss = Some(bits);
+                check(unit.clone(), sites)
+            };
+            assert_eq!(check(unit.clone(), accepted.clone()), Ok(()));
+            let refused = |operand| Err(SiteDefect::Miss { map: 0, operand });
+            // 2 is an Int but not a Bool, though both are stored as I32.
+            assert_eq!(missing(0, 2), refused(0));
+            assert_eq!(missing(1, u64::from(u32::MAX)), Ok(()));
+            // Bit 40 is beyond a binary32 Real.
+            assert_eq!(missing(2, 1 << 40), refused(2));
+            // A tag holds the position of one of the Sum's two variants.
+            assert_eq!(missing(3, 2), refused(3));
+        }
+
+        #[test]
+        fn a_map_reads_only_what_an_earlier_map_yields() {
+            let (unit, state, planar) = sweep();
+            // The faces read a flux they yield themselves.
+            let mut own = fluxes(state, planar);
+            own.maps[0].operands.push(read(2, 0, &[0], None));
+            let refused = Err(SiteDefect::ReadsUnwritten {
+                map: 0,
+                operand: 10,
+            });
+            assert_eq!(check(unit.clone(), own), refused);
+            // The cells read fluxes a later map yields.
+            let mut later = fluxes(state, planar);
+            later.maps.swap(0, 1);
+            let refused = Err(SiteDefect::ReadsUnwritten { map: 0, operand: 0 });
+            assert_eq!(check(unit, later), refused);
+        }
+
+        #[test]
+        fn a_result_is_written_on_the_domain_its_map_covers() {
+            // An output on a fixed domain of its own, which the map covers.
+            let fixed = ShapeEntry::Fixed(ShapeValue::Domain(vec![
+                Axis {
+                    origin: 0,
+                    extent: 4
+                };
+                2
+            ]));
+            assert_eq!(check(stencil(fixed.clone()), laplacian()), Ok(()));
+            let refused = Err(SiteDefect::Result { map: 0, result: 0 });
+            // Covering the input's domain instead.
+            let mut sites = laplacian();
+            sites.maps[0].over = 0;
+            assert_eq!(check(stencil(fixed), sites), refused);
+            // Writing the input.
+            let mut sites = laplacian();
+            sites.maps[0].results[0].field = 0;
+            assert_eq!(check(stencil(at(0)), sites), refused);
+        }
+
+        #[test]
+        fn each_written_leaf_has_exactly_one_result() {
+            let (unit, state, planar) = sweep();
+            let mut twice = fluxes(state, planar);
+            twice.maps[1].results[4].leaf = Leaf(0);
+            let refused = |leaf| {
+                Err(SiteDefect::Written {
+                    field: 1,
+                    leaf: Leaf(leaf),
+                })
+            };
+            assert_eq!(check(unit.clone(), twice), refused(0));
+            let mut never = fluxes(state, planar);
+            never.maps[1].results.pop();
+            assert_eq!(check(unit, never), refused(4));
+        }
+
+        #[test]
+        fn the_first_defect_in_the_stated_order_is_reported() {
+            // A missing output comes before a map named as a stage.
+            let mut sites = laplacian();
+            sites.fields.pop();
+            sites.maps[0].entry = "step".into();
+            assert_eq!(check(stencil(at(0)), sites), Err(SiteDefect::Outputs));
+            // Within a map, every read's rank before any read's miss.
+            let (unit, mut sites) = mixed();
+            let operands = &mut sites.maps[0].operands;
+            operands[0] = read(0, 0, &[1], Some(2));
+            operands[2] = read(2, 0, &[1, 1], None);
+            let refused = Err(SiteDefect::Rank { map: 0, operand: 2 });
+            assert_eq!(check(unit, sites), refused);
+        }
+    }
 }
 
 mod host {

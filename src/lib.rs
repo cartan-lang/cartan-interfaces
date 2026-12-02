@@ -1653,6 +1653,257 @@ pub enum Consumer {
 }
 
 // ===========================================================================
+// Sites: a unit's computation, one site at a time
+// ===========================================================================
+
+/// A whole unit restated as functions of one site, for an executor that
+/// supplies its own traversal of each domain.
+///
+/// The description is emitted together with its unit and is valid only
+/// with that unit: it refers to the unit's ports and shape values by their
+/// places in it. [`EmittedSites`] holds the two together once they have
+/// been checked against each other. A description is never paired with a
+/// unit obtained by another call, even for the same demands.
+///
+/// It states the same computation as the unit, for one evaluation:
+/// evaluating its maps in order, each at every site of its domain, gives
+/// every output of the unit the value the unit's own stages give it, with
+/// the same bits on the same target. The unit has no other result. This is
+/// the supplier's promise; a check of the description cannot establish it.
+///
+/// A unit has such a description only if nothing it needs waits on a stage:
+/// every domain a map covers or reads is fixed or supplied by an input, the
+/// unit assumes no shape a stage determines, and it returns no input
+/// unchanged. A shape value is supplied by an input when its producer is
+/// [`Producer::Input`].
+///
+/// One evaluation says nothing about a sequence of them. The maps are one
+/// update only when the outputs are the next values of exactly the States
+/// one update writes, and every input is a Param or a State. An input whose
+/// node is derived changes whenever what it derives from does, and a State
+/// the same update writes but the unit does not compute would be left
+/// behind.
+///
+/// It says nothing about storage. A field is named by a port or declared as
+/// scratch, and a scalar within an element by its leaf, never by a plane, an
+/// offset or a region. An executor may hold a field in any arrangement.
+///
+/// Gap: a site's own coordinates as operands.
+///
+/// Gap: results that are not Arrays, and Arrays with an open axis.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sites {
+    /// Every Array a map reads or writes. No port appears twice.
+    pub fields: Vec<SiteField>,
+    /// Maps in evaluation order.
+    pub maps: Vec<SiteMap>,
+    /// Shape values the tests read, each fixed or supplied by an input. In
+    /// order they make the words of the tests' frame, as a [`Frame`] holds
+    /// shape values: one word for a presence or a length, and an origin and
+    /// an extent for each axis of a domain, in axis order. A fixed value
+    /// contributes the words of its own value.
+    pub uses: Vec<ShapeEntry>,
+    /// What the functions assume of the bound shapes, read from the words
+    /// `uses` makes. Every test holds, or the description does not apply and
+    /// the unit runs by its stages.
+    pub tests: Vec<FrameTest>,
+}
+
+/// An Array that site maps read or write.
+///
+/// A field's element is a fiber in a layout, and its domain is a shape
+/// entry. For an input or an output, these are its port's Array element,
+/// the part of the port's [`Layout::Array`], and the port's one shape
+/// entry. Two fields have the same domain when their entries are equal: the
+/// same shape value, or equal fixed values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteField {
+    /// An input of the unit, by its place in the unit's inputs. No map
+    /// writes it.
+    Input(u32),
+    /// A computed result of the unit, by its place in the unit's outputs.
+    /// Exactly one result writes each of its leaves.
+    Output(u32),
+    /// An Array that exists only during one evaluation. Its element is the
+    /// fiber given, in the layout given. It has the domain and the axis
+    /// forms of the earlier field named by its place. Exactly one result
+    /// writes each of its leaves.
+    Scratch {
+        element: FiberRef,
+        layout: LayoutRef,
+        domain: u32,
+    },
+}
+
+/// One scalar of an element: its place among the scalars of the element's
+/// fiber in kind order, the order in which a layout that fits the fiber
+/// holds them. A Sum's tag comes first, then the scalars of each payload in
+/// declared order. A leaf has the primitive its place gives it, stored as
+/// the scalar the element's layout gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Leaf(pub u32);
+
+/// One argument of a site function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operand {
+    /// A leaf of a field's element at a fixed offset from the site, one
+    /// offset for each axis. The field is an input, or a scratch or output
+    /// field whose leaf an earlier map writes.
+    ///
+    /// The site has a coordinate on each axis of the domain its map covers.
+    /// The read is at that coordinate plus the offset, as integers with no
+    /// width, located in the domain of the field read by that field's own
+    /// origin, extent and axis form. On a periodic axis the coordinate
+    /// wraps, unless the axis has no extent, where the read misses. On a
+    /// closed axis a coordinate outside the domain misses. A read that
+    /// misses yields the value of the leaf's type with the bits of `miss`
+    /// and reads nothing from the field. `None` states that under the tests
+    /// no evaluated read misses. A map over an empty domain evaluates no
+    /// read.
+    Read {
+        field: u32,
+        leaf: Leaf,
+        offset: Vec<i64>,
+        miss: Option<u64>,
+    },
+    /// A leaf of an input whose kind is a fiber: the same value at every
+    /// site.
+    Scalar { input: u32, leaf: Leaf },
+}
+
+/// One result of a site function: the leaf of a field's element at the site.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteResult {
+    pub field: u32,
+    pub leaf: Leaf,
+}
+
+/// A function evaluated once at each site of one field's domain.
+///
+/// The function is pure: its results depend only on its operands, and
+/// evaluations at different sites are independent and may run in any order
+/// or together. It reads none of its own results.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SiteMap {
+    /// The function's name in the code. It is not empty, and no two maps,
+    /// and no map and stage of the unit, share a name.
+    pub entry: String,
+    /// The field whose domain the map covers. Every result is a leaf of a
+    /// scratch or output field with that domain.
+    pub over: u32,
+    /// Arguments in the function's parameter order.
+    pub operands: Vec<Operand>,
+    /// Results in the function's result order.
+    pub results: Vec<SiteResult>,
+}
+
+/// Why [`EmittedSites::new`] refused a description.
+///
+/// The check reports the first defect it finds, in the order of these
+/// variants, except that it takes each field in turn from `Field` to
+/// `Unresolved`, and each map in turn from `Entry` to `Result`, before the
+/// next. Within a variant it takes inputs, fields, entries of `uses`,
+/// tests, operands, results and leaves in order. Fields, maps, operands and
+/// results are named by their places in the description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SiteDefect {
+    /// The site code is for another target than the unit's code, or the
+    /// unit's code is host code, which has no site description.
+    Target,
+    /// The unit returns an input unchanged: it has a selection.
+    Selected,
+    /// The unit assumes of this input a shape that a stage determines.
+    Assumes { input: u32 },
+    /// A field names an input or output the unit does not have, or one
+    /// whose kind is not an Array with closed and periodic axes only, or
+    /// one whose element has more leaves than a [`Leaf`] can number.
+    Field(u32),
+    /// A field names the same input or output as an earlier field.
+    Repeated(u32),
+    /// A scratch field's `domain` is not the place of an earlier field, its
+    /// `element` is not a fiber of the unit's kinds, its `layout` does not
+    /// fit that fiber, or the fiber has more leaves than a [`Leaf`] can
+    /// number.
+    Scratch(u32),
+    /// A field's domain is neither fixed nor supplied by an input.
+    Unresolved(u32),
+    /// An output of the unit is named by no field.
+    Outputs,
+    /// An entry of `uses` names no shape value of the unit, or one that no
+    /// input supplies.
+    Use(u32),
+    /// A test reads a word beyond the frame that `uses` makes.
+    Test(u32),
+    /// A map's entry is empty, is the entry of an earlier map, or is the
+    /// entry or fast entry of a stage of the unit.
+    Entry { map: u32 },
+    /// A map covers no field of the description; an operand or result
+    /// names a field or input that does not exist, or a leaf its element
+    /// does not have; or a scalar operand names an input whose kind is not
+    /// a fiber.
+    Unknown { map: u32 },
+    /// A read's offset has another length than the rank of the field it
+    /// reads, or that rank differs from the rank of the field the map
+    /// covers.
+    Rank { map: u32, operand: u32 },
+    /// A read's miss is not a value of its leaf: it has a bit set above the
+    /// leaf's stored width, or the leaf is a Bool and the miss is neither 0
+    /// nor 1, or the leaf is a Sum's tag and the miss is not the position of
+    /// one of its variants.
+    Miss { map: u32, operand: u32 },
+    /// A read names a leaf of a scratch or output field that no result of
+    /// an earlier map yields. A map's own results do not count.
+    ReadsUnwritten { map: u32, operand: u32 },
+    /// A result's field is an input, or does not have the domain of the
+    /// field the map covers.
+    Result { map: u32, result: u32 },
+    /// A leaf of an output or scratch field is yielded by no result of any
+    /// map, or by more than one, counting every result of every map.
+    Written { field: u32, leaf: Leaf },
+}
+
+/// Code for the functions of a [`Sites`] description, one for each map,
+/// under its entry name.
+///
+/// Each function takes one scalar for each operand, by value and in order,
+/// and yields one scalar for each result, in order. A scalar has the type
+/// its leaf's layout gives it: a 32-bit or 64-bit integer, or a binary32 or
+/// binary64 real. A function yields every result whenever it returns, reads
+/// no result, and does nothing else that can be observed. On operands the
+/// tests admit it always returns.
+///
+/// Its arithmetic has the numerical rules [`Code`] states for the same
+/// target, and results are equal bit for bit to the unit's within one
+/// target, one width and one binding of the native mathematical functions.
+///
+/// Besides the functions, the code defines only names that begin with one
+/// of the entry names.
+///
+/// An executor compares each function's name, parameters and results with
+/// the description when it prepares the code, and refuses a mismatch before
+/// anything runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SiteCode {
+    /// A module that exports each function, with scalar parameters and one
+    /// return value for each result. It has no start function, no memory
+    /// and no mutable global. Its only imports are the mathematical
+    /// functions [`Code::Wasm`] admits.
+    ///
+    /// Gap: a lane-wise form of the same function.
+    Wasm(Vec<u8>),
+    /// Source that defines each function as an ordinary function returning
+    /// nothing. The operands are followed by one reference for each result,
+    /// to storage of the calling thread.
+    Metal(String),
+    /// Source that defines each function as a device function returning
+    /// nothing. The operands are followed by one pointer for each result;
+    /// the pointers are distinct and writable by the calling thread. The
+    /// code uses nothing that identifies a thread, a block or a launch, and
+    /// no atomic or barrier operation.
+    Cuda(String),
+}
+
+// ===========================================================================
 // Supply: compiler services for the runtime
 // ===========================================================================
 
@@ -1660,6 +1911,26 @@ pub enum Consumer {
 pub struct Emitted {
     pub unit: Checked,
     pub code: Code,
+}
+
+/// A unit and the same computation restated one site at a time, emitted
+/// together and checked against each other.
+///
+/// It is made only by [`EmittedSites::new`], which takes the three parts,
+/// checks the description against that unit and the site code's target
+/// against the unit's code, and keeps them. Its parts are read and never
+/// replaced, so a checked description cannot come to accompany another
+/// unit.
+///
+/// The check establishes that the description is consistent with the
+/// unit. It does not establish that the functions compute what the unit
+/// computes, which is the supplier's promise; that the code defines them
+/// with the stated signatures, which an executor checks when it prepares
+/// the code; or anything about a sequence of evaluations.
+pub struct EmittedSites {
+    emitted: Emitted,
+    sites: Sites,
+    code: SiteCode,
 }
 
 /// A registered expression in the supplier's accepted program.
@@ -1788,6 +2059,19 @@ pub trait Supplier {
         choice: &FusionChoice,
     ) -> Option<Result<FusionPlan, Self::Diagnostic>> {
         let _ = (demands, choice);
+        None
+    }
+
+    /// The unit for these demands and target together with the same
+    /// computation restated one site at a time, for an executor with its
+    /// own traversal. `None` means the supplier offers no such restatement
+    /// for them; [`Supplier::unit`] remains the way to obtain the unit.
+    fn sites(
+        &self,
+        demands: &[Demand],
+        target: Target,
+    ) -> Option<Result<EmittedSites, Self::Diagnostic>> {
+        let _ = (demands, target);
         None
     }
 

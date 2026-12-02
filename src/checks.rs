@@ -1202,6 +1202,19 @@ impl FrameValue {
 }
 
 impl FrameTest {
+    /// The words the test reads.
+    fn words(&self) -> impl Iterator<Item = u32> {
+        let values: Vec<FrameValue> = match self {
+            FrameTest::Equal(a, b) => vec![*a, *b],
+            FrameTest::IntSpan { origin, extent, .. } => vec![*origin, *extent],
+            FrameTest::Product { extents, .. } => extents.clone(),
+        };
+        values.into_iter().filter_map(|value| match value {
+            FrameValue::Word(word) => Some(word),
+            FrameValue::Constant(_) => None,
+        })
+    }
+
     /// Whether the test holds of `frame`, the words of one launch laid out
     /// as [`Stage::frame`] gives them. With an empty frame, only a test of
     /// constants alone can hold, so a planner decides those the same way.
@@ -1254,18 +1267,7 @@ impl FastEntry {
 
     /// The words the tests read.
     pub fn words(&self) -> impl Iterator<Item = u32> + '_ {
-        let word = |value: &FrameValue| match value {
-            FrameValue::Word(word) => Some(*word),
-            FrameValue::Constant(_) => None,
-        };
-        self.tests.iter().flat_map(move |test| {
-            let values: Vec<FrameValue> = match test {
-                FrameTest::Equal(a, b) => vec![*a, *b],
-                FrameTest::IntSpan { origin, extent, .. } => vec![*origin, *extent],
-                FrameTest::Product { extents, .. } => extents.clone(),
-            };
-            values.into_iter().filter_map(move |value| word(&value))
-        })
+        self.tests.iter().flat_map(FrameTest::words)
     }
 }
 
@@ -2015,5 +2017,434 @@ impl Unit {
             }
             _ => None,
         }
+    }
+}
+
+// Sites: a unit's computation, one site at a time
+
+/// The most leaves a field's element may have: one for each [`Leaf`].
+const MOST_LEAVES: u64 = 1 << 32;
+
+/// What the check of a [`Sites`] description has found of one field.
+struct Known {
+    /// The element's fiber and the layout of one element.
+    element: FiberRef,
+    layout: LayoutRef,
+    /// The element's leaf count.
+    leaves: u64,
+    /// The domain's axis count.
+    rank: usize,
+    /// The domain's shape entry, by which fields compare domains.
+    domain: ShapeEntry,
+    /// Whether maps write the field: an output or scratch field.
+    written: bool,
+}
+
+impl EmittedSites {
+    /// Check a description against the unit it was emitted with, and the
+    /// site code's target against the unit's code, and keep the three
+    /// together. A refusal is the first defect in the order [`SiteDefect`]
+    /// states.
+    pub fn new(emitted: Emitted, sites: Sites, code: SiteCode) -> Result<Self, SiteDefect> {
+        let same_target = matches!(
+            (&emitted.code, &code),
+            (Code::Wasm(_), SiteCode::Wasm(_))
+                | (Code::Metal(_), SiteCode::Metal(_))
+                | (Code::Cuda(_), SiteCode::Cuda(_))
+        );
+        if !same_target {
+            return Err(SiteDefect::Target);
+        }
+        consistent(&emitted.unit, &sites)?;
+        Ok(Self {
+            emitted,
+            sites,
+            code,
+        })
+    }
+
+    /// The unit, as [`Supplier::unit`] supplies it for the same demands and
+    /// target.
+    pub fn emitted(&self) -> &Emitted {
+        &self.emitted
+    }
+
+    /// The restatement, consistent with that unit.
+    pub fn sites(&self) -> &Sites {
+        &self.sites
+    }
+
+    /// The functions, for the target of the unit's code.
+    pub fn code(&self) -> &SiteCode {
+        &self.code
+    }
+}
+
+/// Check a description against its unit, after the target.
+fn consistent(checked: &Checked, sites: &Sites) -> Result<(), SiteDefect> {
+    let unit = checked.unit();
+    if !unit.selected.is_empty() {
+        return Err(SiteDefect::Selected);
+    }
+    let supplied = |shape: ShapeRef| matches!(checked.producer(shape), Some(Producer::Input(_)));
+    for (index, port) in unit.inputs.iter().enumerate() {
+        if port.assumes.iter().any(|assumed| !supplied(assumed.equals)) {
+            return Err(SiteDefect::Assumes {
+                input: index as u32,
+            });
+        }
+    }
+
+    let counts = unit.kinds.fiber_scalars();
+    let mut fields: Vec<Known> = Vec::with_capacity(sites.fields.len());
+    let mut ports: HashSet<(bool, u32)> = HashSet::new();
+    let mut named = vec![false; unit.outputs.len()];
+    for (index, field) in sites.fields.iter().enumerate() {
+        let at = index as u32;
+        let known = match *field {
+            SiteField::Input(port) | SiteField::Output(port) => {
+                let output = matches!(field, SiteField::Output(_));
+                let stated = if output {
+                    let port = unit.outputs.get(port as usize);
+                    port.map(|port| (port.kind, port.layout, &port.shape))
+                } else {
+                    let port = unit.inputs.get(port as usize);
+                    port.map(|port| (port.kind, port.layout, &port.shape))
+                };
+                let known = stated.and_then(|(kind, layout, shape)| {
+                    port_field(unit, &counts, kind, layout, shape, output)
+                });
+                let known = known.ok_or(SiteDefect::Field(at))?;
+                if !ports.insert((output, port)) {
+                    return Err(SiteDefect::Repeated(at));
+                }
+                if output {
+                    named[port as usize] = true;
+                }
+                known
+            }
+            SiteField::Scratch {
+                element,
+                layout,
+                domain,
+            } => {
+                let held = Representation::Fiber(element);
+                let fits = unit
+                    .layouts
+                    .holds(layout, &unit.kinds, held, &mut HashMap::new());
+                let leaves = counts.get(element.0 as usize).copied().flatten();
+                let (Some(of), Some(leaves), true) = (fields.get(domain as usize), leaves, fits)
+                else {
+                    return Err(SiteDefect::Scratch(at));
+                };
+                if leaves > MOST_LEAVES {
+                    return Err(SiteDefect::Scratch(at));
+                }
+                Known {
+                    element,
+                    layout,
+                    leaves,
+                    rank: of.rank,
+                    domain: of.domain.clone(),
+                    written: true,
+                }
+            }
+        };
+        if let ShapeEntry::Runtime(shape) = known.domain {
+            if !supplied(shape) {
+                return Err(SiteDefect::Unresolved(at));
+            }
+        }
+        fields.push(known);
+    }
+    if named.contains(&false) {
+        return Err(SiteDefect::Outputs);
+    }
+
+    // The tests' frame holds the words of each shape value used, in order.
+    let mut words = 0u64;
+    for (index, entry) in sites.uses.iter().enumerate() {
+        let field = match entry {
+            ShapeEntry::Fixed(value) => Some(value_field(value)),
+            ShapeEntry::Runtime(shape) => unit
+                .shape_fields
+                .get(shape.0 as usize)
+                .copied()
+                .filter(|_| supplied(*shape)),
+        };
+        let field = field.ok_or(SiteDefect::Use(index as u32))?;
+        words = words.saturating_add(frame_words(field));
+    }
+    for (index, test) in sites.tests.iter().enumerate() {
+        if test.words().any(|word| u64::from(word) >= words) {
+            return Err(SiteDefect::Test(index as u32));
+        }
+    }
+
+    // A name means one function in one role.
+    let stages: HashSet<&str> = unit
+        .stages
+        .iter()
+        .flat_map(|stage| {
+            let fast = stage.fast.as_ref().map(|fast| fast.entry.as_str());
+            std::iter::once(stage.entry.as_str()).chain(fast)
+        })
+        .collect();
+    let mut entries: HashSet<&str> = HashSet::new();
+    // Leaves yielded by earlier maps, as field and leaf places.
+    let mut written: HashSet<(u32, u32)> = HashSet::new();
+    for (index, map) in sites.maps.iter().enumerate() {
+        let at = index as u32;
+        let entry = map.entry.as_str();
+        if entry.is_empty() || stages.contains(entry) || !entries.insert(entry) {
+            return Err(SiteDefect::Entry { map: at });
+        }
+
+        let unknown = SiteDefect::Unknown { map: at };
+        let over = fields.get(map.over as usize).ok_or(unknown)?;
+        let field_leaf = |field: u32, leaf: Leaf| {
+            let known = fields.get(field as usize)?;
+            leaf_most(unit, &counts, known.layout, known.element, leaf)
+        };
+        // The largest value of each operand's leaf.
+        let mut most = Vec::with_capacity(map.operands.len());
+        for operand in &map.operands {
+            let found = match operand {
+                Operand::Read { field, leaf, .. } => field_leaf(*field, *leaf),
+                Operand::Scalar { input, leaf } => {
+                    unit.inputs.get(*input as usize).and_then(|port| {
+                        match unit.kinds.get(port.kind) {
+                            Some(Kind::Fiber(fiber)) => {
+                                leaf_most(unit, &counts, port.layout, *fiber, *leaf)
+                            }
+                            _ => None,
+                        }
+                    })
+                }
+            };
+            most.push(found.ok_or(unknown)?);
+        }
+        for result in &map.results {
+            field_leaf(result.field, result.leaf).ok_or(unknown)?;
+        }
+
+        let reads = || {
+            map.operands
+                .iter()
+                .enumerate()
+                .filter_map(|(place, operand)| match operand {
+                    Operand::Read {
+                        field,
+                        leaf,
+                        offset,
+                        miss,
+                    } => Some((place, *field, *leaf, offset, *miss)),
+                    Operand::Scalar { .. } => None,
+                })
+        };
+        for (place, field, _, offset, _) in reads() {
+            let rank = fields[field as usize].rank;
+            if offset.len() != rank || rank != over.rank {
+                return Err(SiteDefect::Rank {
+                    map: at,
+                    operand: place as u32,
+                });
+            }
+        }
+        for (place, _, _, _, miss) in reads() {
+            if miss.is_some_and(|bits| bits > most[place]) {
+                return Err(SiteDefect::Miss {
+                    map: at,
+                    operand: place as u32,
+                });
+            }
+        }
+        for (place, field, leaf, _, _) in reads() {
+            if fields[field as usize].written && !written.contains(&(field, leaf.0)) {
+                return Err(SiteDefect::ReadsUnwritten {
+                    map: at,
+                    operand: place as u32,
+                });
+            }
+        }
+        for (place, result) in map.results.iter().enumerate() {
+            let known = &fields[result.field as usize];
+            if !known.written || known.domain != over.domain {
+                return Err(SiteDefect::Result {
+                    map: at,
+                    result: place as u32,
+                });
+            }
+        }
+        written.extend(
+            map.results
+                .iter()
+                .map(|result| (result.field, result.leaf.0)),
+        );
+    }
+
+    // Every leaf of a written field is yielded exactly once.
+    let mut yields: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for result in sites.maps.iter().flat_map(|map| &map.results) {
+        let count = yields.entry((result.field, result.leaf.0)).or_insert(0);
+        *count = count.saturating_add(1);
+    }
+    for (index, known) in fields.iter().enumerate() {
+        if !known.written {
+            continue;
+        }
+        let field = index as u32;
+        // Below `MOST_LEAVES`, every leaf has a place in a `u32`.
+        let defect = |leaf: u64| SiteDefect::Written {
+            field,
+            leaf: Leaf(leaf as u32),
+        };
+        let mut next = 0u64;
+        for (&(_, leaf), &count) in yields.range((field, 0)..=(field, u32::MAX)) {
+            let leaf = u64::from(leaf);
+            if leaf > next {
+                return Err(defect(next));
+            }
+            if count > 1 {
+                return Err(defect(leaf));
+            }
+            next = leaf + 1;
+        }
+        if next < known.leaves {
+            return Err(defect(next));
+        }
+    }
+    Ok(())
+}
+
+/// What the check knows of a port named as a field, or `None` if the port
+/// is not an Array with closed and periodic axes whose leaves a [`Leaf`]
+/// can number.
+fn port_field(
+    unit: &Unit,
+    counts: &[Option<u64>],
+    kind: KindRef,
+    layout: LayoutRef,
+    shape: &[ShapeEntry],
+    written: bool,
+) -> Option<Known> {
+    let Some(Kind::Array { element, axes }) = unit.kinds.get(kind) else {
+        return None;
+    };
+    let Some(Layout::Array(part)) = unit.layouts.get(layout) else {
+        return None;
+    };
+    let bounded = |axis: &AxisKind| matches!(axis, AxisKind::Closed | AxisKind::Periodic);
+    let leaves = counts.get(element.0 as usize).copied().flatten()?;
+    if !axes.iter().all(bounded) || leaves > MOST_LEAVES {
+        return None;
+    }
+    Some(Known {
+        element: *element,
+        layout: *part,
+        leaves,
+        rank: axes.len(),
+        // An Array's one shape field is its domain.
+        domain: shape.first()?.clone(),
+        written,
+    })
+}
+
+/// The shape field whose value this is.
+fn value_field(value: &ShapeValue) -> ShapeField {
+    match value {
+        ShapeValue::Presence(_) => ShapeField::Presence,
+        ShapeValue::Length(_) => ShapeField::Length,
+        ShapeValue::EncodedLength(_) => ShapeField::EncodedLength,
+        ShapeValue::Domain(axes) => ShapeField::Domain { rank: axes.len() },
+    }
+}
+
+/// The words a shape field takes in a frame, as [`Frame`] lays them out,
+/// counted without a limit.
+fn frame_words(field: ShapeField) -> u64 {
+    match field {
+        ShapeField::Presence | ShapeField::Length | ShapeField::EncodedLength => 1,
+        ShapeField::Domain { rank } => (rank as u64).saturating_mul(2),
+    }
+}
+
+/// The largest value, as bits, of one leaf of a fiber whose element has the
+/// given layout, or `None` if the element has no such leaf. A Bool holds 0
+/// or 1, and a Sum's tag the position of one of its variants; any other
+/// leaf holds every value of its stored width. The layout must fit the
+/// fiber.
+///
+/// The leaf is found by descending through the layout's parts, so a widely
+/// shared fiber is never expanded.
+fn leaf_most(
+    unit: &Unit,
+    counts: &[Option<u64>],
+    layout: LayoutRef,
+    fiber: FiberRef,
+    leaf: Leaf,
+) -> Option<u64> {
+    let width = |held: Representation| match held {
+        Representation::Fiber(fiber) => counts.get(fiber.0 as usize).copied().flatten(),
+        Representation::Field(field) => Some(field.scalars()),
+        Representation::Scalar(_) | Representation::Endpoint => Some(1),
+        Representation::Kind(_) => None,
+    };
+    let mut layout = layout;
+    let mut held = Representation::Fiber(fiber);
+    let mut leaf = u64::from(leaf.0);
+    // The variant count of the Sum whose tag the descent has entered.
+    let mut tag: Option<u64> = None;
+    loop {
+        let how = unit.layouts.get(layout)?;
+        let (place, member) = match held.form(&unit.kinds) {
+            RepresentationForm::Scalar(primitive) => {
+                let Layout::Scalar(scalar) = how else {
+                    return None;
+                };
+                return (leaf == 0).then_some(match (tag, primitive, scalar) {
+                    (Some(variants), ..) => variants.saturating_sub(1),
+                    (None, Primitive::Bool, _) => 1,
+                    (None, _, Scalar::I32 | Scalar::F32) => u64::from(u32::MAX),
+                    (None, _, Scalar::I64 | Scalar::F64) => u64::MAX,
+                });
+            }
+            RepresentationForm::Each(members) => {
+                let mut place = 0u64;
+                loop {
+                    let member = *members.get(usize::try_from(place).ok()?)?;
+                    let width = width(member)?;
+                    if leaf < width {
+                        break (place, member);
+                    }
+                    leaf -= width;
+                    place += 1;
+                }
+            }
+            RepresentationForm::Alike(member, copies) => {
+                let width = width(member)?;
+                let place = leaf.checked_div(width)?;
+                if place >= u64::from(copies) {
+                    return None;
+                }
+                leaf %= width;
+                (place, member)
+            }
+            _ => return None,
+        };
+        // A Sum fiber's first member is its tag.
+        tag = match (place, held) {
+            (0, Representation::Fiber(fiber)) => match unit.kinds.get_fiber(fiber) {
+                Some(Fiber::Sum(variants)) => Some(variants.len() as u64),
+                _ => None,
+            },
+            _ => None,
+        };
+        held = member;
+        layout = match how {
+            Layout::Group(parts) => parts.get(usize::try_from(place).ok()?)?.layout,
+            Layout::Repeat { part, count, .. } if place < u64::from(*count) => *part,
+            _ => return None,
+        };
     }
 }
