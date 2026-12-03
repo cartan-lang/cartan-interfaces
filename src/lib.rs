@@ -12,7 +12,9 @@
 //! implement [`Supplier`] for the same runtime. What an application asks of
 //! a runtime is not stated either, while both live in one repository.
 //! [`backend`] states what a runtime asks of the device that runs a
-//! target's code.
+//! target's code. [`execution`] states what a session asks of the engine
+//! that executes its demands, and what that engine takes from a provider of
+//! checked artifacts.
 //!
 //! The boundary between the shared application and a frontend is stated
 //! here and agreed before a frontend in another repository depends on it.
@@ -2451,6 +2453,465 @@ pub mod backend {
         /// The device or its driver failed, or a resource for the launch could
         /// not be had.
         Device,
+    }
+}
+
+// ===========================================================================
+// Execution: a session and the engine that executes its demands
+// ===========================================================================
+
+pub mod execution {
+    //! What a session asks of the engine that executes its demands, and what
+    //! the engine takes from a provider of checked artifacts.
+    //!
+    //! The session keeps the meaning of a run: it resolves names, chooses an
+    //! update and when to stop, and is the only party that publishes a
+    //! State. The engine prepares and executes. It obtains each checked
+    //! artifact from a [`Provider`], chooses a schedule, keeps every
+    //! allocation of a run within one account, issues the work to its device
+    //! and returns a candidate with a receipt of what it issued. It
+    //! interprets a checked unit's ports, slots, shapes and frames itself;
+    //! only a provider reads the expressions a unit computes. A caller
+    //! without a session drives the same engine with a provider that reads
+    //! checked artifacts written earlier.
+    //!
+    //! [`Engine::prepare`] admits a [`Demand`] on a [`Snapshot`] and returns
+    //! a [`Procedure`], allocating no run storage. [`Engine::reserve`] grants
+    //! storage for it, [`Engine::execute`] runs one [`Slice`] of it and
+    //! reports [`Progress`], and [`Engine::resume`] continues an attempt that
+    //! stopped to measure a size. Nothing an attempt computes is published
+    //! until the session publishes its [`Candidate`].
+    //!
+    //! This module's [`Demand`] and [`Fault`] are not the crate's
+    //! [`Demand`](crate::Demand), a computation requested of a supplier, or
+    //! a device's [`Fault`](crate::backend::Fault).
+    //!
+    //! Gap: the schemas of the JSON that [`Procedure::write_json`] and
+    //! [`Receipt::write_execution_json`] write.
+    //!
+    //! Gap: advice before physical placement. A session choosing among
+    //! layouts or decompositions would learn whether each is feasible, its
+    //! resting layout, its costs on entry, for each update and on exit with
+    //! their basis, and its peak bytes for each owner, and would pass the
+    //! chosen schedule back.
+
+    use crate as c;
+    use crate::backend::Backend;
+    use std::{
+        io,
+        num::{NonZeroU64, NonZeroUsize},
+        time::Duration,
+    };
+
+    /// The source of checked artifacts for one accepted program: a compiler,
+    /// or a reader of artifacts written earlier. It prepares only, and runs
+    /// nothing.
+    ///
+    /// Two providers whose scopes and emission options are equal give the
+    /// same artifact for the same roots and target. An engine therefore
+    /// caches each artifact once, by those four, and asks a provider for it
+    /// once.
+    pub trait Provider {
+        /// The identity of the accepted program, which gives the roots their
+        /// meaning. An edit that changes what any root computes changes the
+        /// scope, even where the program's description and every unit's
+        /// description are unchanged, as when only an operator or a constant
+        /// changes.
+        ///
+        /// Decide: how the scope covers expressions registered in the
+        /// program. Registration keeps every root's meaning, but providers
+        /// of the same source can register different expressions, which can
+        /// take the same identities.
+        fn scope(&self) -> [u8; 32];
+
+        /// The identity of the other choices that shape an artifact: the
+        /// numerical profile, and any accepted choice on the language's side
+        /// that still affects the checked artifact.
+        fn emission_options(&self) -> [u8; 32];
+
+        /// The artifact that computes `roots` together for `target`, in every
+        /// form the provider has for it from one lookup. A request the
+        /// provider cannot supply is refused with its report. A restatement
+        /// it declines is not a refusal: the reason accompanies the unit in
+        /// [`Artifact::Stages`], which still runs by its stages, where a
+        /// refusal would lose that route.
+        fn artifact(&self, roots: &[c::Demand], target: c::Target) -> Result<Artifact, c::Report>;
+    }
+
+    /// A checked artifact, which a provider gives by ownership to the one
+    /// cache an engine prepares from.
+    pub enum Artifact {
+        /// The unit and its code. `site_decline` is why the provider did not
+        /// restate the unit one site at a time, where it tried to; it is
+        /// absent where the provider has no such restatement for the unit or
+        /// the target.
+        Stages {
+            unit: c::Emitted,
+            site_decline: Option<c::Report>,
+        },
+        /// The unit restated one site at a time. Its
+        /// [`emitted`](c::EmittedSites::emitted) part is the ordinary unit
+        /// and its code, as [`Artifact::Stages`] would hold them, so either
+        /// route runs from this one artifact.
+        WithSites(c::EmittedSites),
+    }
+
+    /// The identity of the inputs an attempt reads: the provider's scope as
+    /// `graph`, the run, the State version, and the generation of the
+    /// bindings, which a Param bound again at the same version advances.
+    ///
+    /// A session publishes a candidate only while the run, the version and
+    /// the generation it started from are current, so a completion of an
+    /// attempt on a replaced run or an earlier binding never publishes. A run
+    /// that replaces another after an accepted edit starts at version zero
+    /// under the edited program's scope.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct SnapshotId {
+        pub graph: [u8; 32],
+        pub run: u64,
+        pub version: c::Version,
+        pub binding_generation: u64,
+    }
+
+    /// How one input of a snapshot is bound.
+    pub enum Binding<V, F> {
+        /// A value the engine holds. It keeps its backing alive and carries
+        /// its own kind, shape and layout, by which it binds; a place in
+        /// another unit's tables never binds a value.
+        Held(V),
+        /// A typed scalar or pinned input bytes that the caller supplies for
+        /// the attempt. Admission prices any import into run storage.
+        Fresh(F),
+    }
+
+    /// The inputs of an attempt, each bound once, with their identity.
+    pub struct Snapshot<V, F> {
+        pub id: SnapshotId,
+        pub inputs: Vec<(c::Node, Binding<V, F>)>,
+    }
+
+    /// What part of a root's value an observation returns. Each part is
+    /// computed by the same demand and execution as the whole value.
+    pub enum Projection {
+        /// The whole value.
+        Whole,
+        /// The value's shape alone.
+        Shape,
+        /// A scalar value.
+        Scalar,
+        /// Part of an Array: the sites of `window`, an origin and an extent
+        /// for each axis in the Array's logical coordinates, and of each
+        /// element the leaves in `leaves`. `None` selects every site, or
+        /// every leaf; an empty list of leaves selects none.
+        Elements {
+            window: Option<Vec<c::Axis>>,
+            leaves: Option<Vec<c::Leaf>>,
+        },
+    }
+
+    /// What a session asks an engine to prepare and execute.
+    pub enum Demand<'a> {
+        /// The values of these demands of the provider's program, computed
+        /// together.
+        Values(&'a [c::Demand]),
+        /// Advance the run by successive updates. The complete checked update
+        /// gives its write set, its decision and its recovery arms; a
+        /// decision is evaluated before the next values it guards. `until` is
+        /// the stop predicate, tested on entry and after each complete
+        /// update. `zones` is the active expression that counts each update's
+        /// work, with the provider's evidence of when it can change.
+        Advance {
+            update: &'a c::Update,
+            until: Option<c::Node>,
+            zones: Option<(c::Expression, c::WorkCount)>,
+        },
+        /// A part of one root's value.
+        ///
+        /// Gap: observing, at a version of a program that an accepted edit
+        /// replaced, a root that was not prepared before the edit.
+        Observe { root: c::Demand, what: Projection },
+    }
+
+    /// An executable procedure, as [`Engine::prepare`] returns it both for
+    /// the engine's own choice of schedule and for a schedule a caller
+    /// forces.
+    pub trait Procedure {
+        /// A schedule. Passed back to [`Engine::prepare`] as its forced pin,
+        /// it makes the procedure follow the same schedule, on new inputs as
+        /// on these.
+        type Pin;
+
+        /// The schedule this procedure follows.
+        fn pin(&self) -> &Self::Pin;
+
+        /// The procedure's identity.
+        fn id(&self) -> [u8; 32];
+
+        /// The procedure as canonical JSON, written by traversing the
+        /// executable procedure itself: its schema and identity, its pin, the
+        /// identities of its artifacts and guards, each operation with its
+        /// identity and predecessors, the roles of the pieces it touches, the
+        /// choice between a stage's fast and ordinary entry, conditional
+        /// skips, transfers, settlement, measurement and continuation, and
+        /// the point where updates become eligible. Writing it reads no
+        /// State, changes no run and issues no work.
+        fn write_json(&self, out: &mut dyn io::Write) -> io::Result<()>;
+    }
+
+    /// Why [`Engine::prepare`] gave no procedure.
+    pub enum PrepareError {
+        /// The engine cannot admit the demand as asked, as when a forced pin
+        /// does not apply to it.
+        Inadmissible(c::Report),
+        /// The provider refused the artifact, with its own report.
+        Provider(c::Report),
+        /// The device refused the code or failed to prepare it.
+        Device(c::Report),
+    }
+
+    /// The record of one attempt. Clones share one record: the same counters
+    /// and the same spans of issue, in order. It stays readable while the
+    /// attempt is suspended, and is sealed once the attempt settles.
+    pub trait Receipt: Clone {
+        type Plan: Procedure;
+
+        /// The procedure the attempt follows.
+        fn plan(&self) -> &Self::Plan;
+
+        /// The attempt's number, by which a session records what it
+        /// published from the attempt.
+        fn attempt(&self) -> u64;
+
+        /// Each operation executed, by its identity in the plan, in issue
+        /// order.
+        fn visit_launches(&self, visit: &mut dyn FnMut(u32));
+
+        /// The attempt as JSON: its procedure, what it issued and retired,
+        /// and its counters. A refused submission is recorded as refused,
+        /// and a failure after issue keeps what was issued.
+        fn write_execution_json(&self, out: &mut dyn io::Write) -> io::Result<()>;
+    }
+
+    /// The bounds of one call to [`Engine::execute`] or [`Engine::resume`]:
+    /// at most `updates` updates, and none begun once `time_budget` has
+    /// passed. A device call under way completes. A session cancels between
+    /// slices, by starting no other.
+    ///
+    /// Gap: delivering values within a slice. A session that needs a value
+    /// at a boundary ends a slice there.
+    pub struct Slice {
+        pub updates: NonZeroU64,
+        pub time_budget: Option<Duration>,
+    }
+
+    /// Where an advance ended.
+    pub enum Boundary {
+        /// After the updates its slice allowed.
+        Count,
+        /// At the first boundary after its time budget passed.
+        Deadline,
+        /// Where the stop predicate held, at this version.
+        Predicate(c::Version),
+        /// Where an update's decision selected a recovery arm: the snapshot
+        /// the decision read, the update, and the arm.
+        Recovery {
+            input: SnapshotId,
+            update: c::UpdateId,
+            arm: u32,
+        },
+    }
+
+    /// A result the session may publish. An engine publishes nothing.
+    pub enum Candidate<V, C> {
+        /// The values a [`Demand::Values`] asked for.
+        Values(Vec<(c::Demand, V)>),
+        /// The change from the entry snapshot to the last complete boundary:
+        /// `eligible` updates, each of which read one immutable snapshot and
+        /// formed its complete write set, with every logical boundary
+        /// between them checked. `final_writes` is empty when `eligible` is
+        /// zero, and is otherwise exactly the update's write set. A session
+        /// that publishes it installs every write at once and advances the
+        /// version once for each eligible update.
+        Advance {
+            eligible: u64,
+            final_writes: Vec<(c::StateId, V)>,
+            end: Boundary,
+        },
+        /// An owned projection of a root's value, tagged with the root and
+        /// the region and leaves it covers.
+        Capture(C),
+    }
+
+    /// Why an attempt failed. The States and held values it started from are
+    /// as they were, unless `entry_intact` is false.
+    pub struct Fault {
+        pub stop: c::Stop,
+        pub diagnostic: c::Report,
+        /// False when the attempt lost the sole backing of a value it started
+        /// from.
+        pub entry_intact: bool,
+    }
+
+    /// What one slice of an attempt gives. Each outcome names the snapshot
+    /// the attempt started from and carries the attempt's receipt.
+    pub enum Progress<E: Engine> {
+        /// A candidate, for the session to publish or discard.
+        Ready {
+            from: SnapshotId,
+            candidate: Candidate<E::Value, E::Capture>,
+            receipt: E::Receipt,
+        },
+        /// A stage settled a shape value that a later allocation depends on,
+        /// and the attempt stopped before any allocation or issue that
+        /// depends on it. `measured` gives each shape value settled, by the
+        /// content digest of its checked unit and its [`c::ShapeRef`], which
+        /// is local to that unit. `required_total_bytes` is the attempt's
+        /// revised requirement, in absolute bytes. A grant for the shortfall
+        /// lets [`Engine::resume`] continue past the measurement, which is
+        /// never repeated; [`Engine::retire`] ends the attempt instead.
+        Need {
+            from: SnapshotId,
+            continuation: E::Continuation,
+            receipt: E::Receipt,
+            measured: Vec<([u8; 32], c::ShapeRef, c::ShapeValue)>,
+            required_total_bytes: u64,
+        },
+        /// The attempt failed.
+        Failed {
+            from: SnapshotId,
+            fault: Fault,
+            receipt: E::Receipt,
+        },
+    }
+
+    /// The work a grant of storage is for.
+    pub enum Reserve<'a, E: Engine> {
+        /// Starting a procedure on a snapshot.
+        Start(&'a E::Plan, &'a Snapshot<E::Value, E::Fresh>),
+        /// Continuing a suspended attempt.
+        Extend(&'a E::Continuation),
+    }
+
+    /// One account of run storage as it stands: its live limit, the bytes
+    /// charged to it, the bytes granted beyond those charges, the most it
+    /// has had charged, and how many times its work has waited for a launch
+    /// in flight. `by_memory` gives the bytes charged and the bytes granted
+    /// beyond them for each memory, where a memory is an actual owner of
+    /// backing in this engine.
+    ///
+    /// The account covers every allocation of its runs, on each device and
+    /// in host storage, including unspent grants, candidate pieces,
+    /// transfers, scratch, old bindings still pinned and a device's actual
+    /// growth. A shared allocation counts once, and an arena counts its
+    /// capacity and not also the values within it. Overhead of a driver or
+    /// of the engine that it cannot attribute to a run is outside the
+    /// account.
+    pub struct AccountView<M> {
+        pub limit: u64,
+        pub charged: u64,
+        pub reserved_extra: u64,
+        pub high_water: u64,
+        pub by_memory: Vec<(M, u64, u64)>,
+        pub waits: u64,
+    }
+
+    /// The engine that prepares and executes a session's demands on one
+    /// device.
+    pub trait Engine: Sized {
+        /// A value the engine holds. A clone refers to the same backing.
+        type Value: Clone;
+        /// A value a caller supplies for one attempt.
+        type Fresh;
+        /// A schedule.
+        type Pin;
+        type Plan: Procedure<Pin = Self::Pin>;
+        type Receipt: Receipt<Plan = Self::Plan>;
+        /// An account of run storage, with a live limit.
+        type Account;
+        /// An actual owner of backing, as an account reports it.
+        type Memory;
+        /// Storage granted for work. It is linear: it owns a claim on the
+        /// account's ledger, which the work it is for takes over until it
+        /// settles; dropped unspent, it releases the claim.
+        type Grant;
+        /// A suspended attempt. It is linear: it owns every ticket the
+        /// attempt issued until they settle.
+        type Continuation;
+        /// An owned projection of a value.
+        type Capture;
+
+        /// An engine that issues its work to `device`.
+        fn with_backend(device: Box<dyn Backend>) -> Self;
+
+        /// A new account whose limit is `limit` bytes.
+        fn open_account(&self, limit: u64) -> Self::Account;
+
+        /// The account as it stands.
+        fn account_view(&self, account: &Self::Account) -> AccountView<Self::Memory>;
+
+        /// Set the account's live limit. Charges already made and work
+        /// already issued survive a lower limit; later growth is checked
+        /// against the limit then in force.
+        fn limit_memory(&self, account: &Self::Account, bytes: u64);
+
+        /// Admit `demand` on `entry`, choose its schedule or follow `forced`,
+        /// and prepare it, without allocating run storage. Admission looks
+        /// only at the roots' identities, the program's declared facts and
+        /// the entry's metadata. The engine asks `graph` for each artifact
+        /// once and caches it by the provider's scope and emission options,
+        /// the target and the roots; a procedure owns the code prepared for
+        /// it. Its work runs on at most `worker_cap` workers. A forced pin
+        /// that does not apply refuses the demand, and no work is issued.
+        fn prepare(
+            &self,
+            graph: &dyn Provider,
+            demand: Demand<'_>,
+            entry: &Snapshot<Self::Value, Self::Fresh>,
+            account: &Self::Account,
+            forced: Option<&Self::Pin>,
+            worker_cap: NonZeroUsize,
+        ) -> Result<Self::Plan, PrepareError>;
+
+        /// Grant the storage the work needs beyond what is already charged,
+        /// checking the account's occupancy, other attempts included, at
+        /// once.
+        ///
+        /// Decide: how a grant covers growth beyond the bytes asked, as when
+        /// a device rounds a memory up or keeps the old one while copying
+        /// it. Meanwhile growth of unknown size under a limit is refused, and
+        /// storage already charged stays usable.
+        fn reserve(
+            &self,
+            account: &Self::Account,
+            for_work: Reserve<'_, Self>,
+        ) -> Result<Self::Grant, Fault>;
+
+        /// Run one slice of `plan` on `input`, spending `grant`. The
+        /// procedure's guards are checked against the input before anything
+        /// is issued.
+        fn execute(
+            &self,
+            plan: &Self::Plan,
+            input: &Snapshot<Self::Value, Self::Fresh>,
+            slice: Slice,
+            grant: Self::Grant,
+        ) -> Progress<Self>;
+
+        /// Continue a suspended attempt with a new slice and grant. The
+        /// attempt's origin and the grant are checked again, and the slice is
+        /// clamped to the updates the attempt had left.
+        fn resume(
+            &self,
+            pending: Self::Continuation,
+            from: SnapshotId,
+            slice: Slice,
+            grant: Self::Grant,
+        ) -> Progress<Self>;
+
+        /// End a suspended attempt: wait for everything it issued, then seal
+        /// and return its receipt, with any fault that arrived meanwhile.
+        /// Dropping a continuation retires it the same way.
+        fn retire(&self, pending: Self::Continuation) -> (Self::Receipt, Option<Fault>);
     }
 }
 
