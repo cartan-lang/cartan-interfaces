@@ -2079,6 +2079,15 @@ impl EmittedSites {
     pub fn code(&self) -> &SiteCode {
         &self.code
     }
+
+    /// The three parts, taken out of the bundle: the unit with its code, the
+    /// restatement and the functions. A caller can then hand the unit's code
+    /// to [`Backend::prepare`] once and keep the description and the site
+    /// code beside the checked unit it holds. The parts leave the bundle,
+    /// and only [`EmittedSites::new`] puts parts together again.
+    pub fn into_parts(self) -> (Emitted, Sites, SiteCode) {
+        (self.emitted, self.sites, self.code)
+    }
 }
 
 /// Check a description against its unit, after the target.

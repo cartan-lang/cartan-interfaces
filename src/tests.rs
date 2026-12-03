@@ -2204,6 +2204,19 @@ mod unit {
         }
 
         #[test]
+        fn the_parts_come_out_as_they_went_in() {
+            let unit = emitted(stencil(at(0)), Code::Wasm(vec![0, 97]));
+            let checked = format!("{:?}", unit.unit);
+            let code = SiteCode::Wasm(vec![0, 97, 115]);
+            let kept = EmittedSites::new(unit, laplacian(), code.clone()).expect("consistent");
+            let (unit, sites, site_code) = kept.into_parts();
+            assert_eq!(format!("{:?}", unit.unit), checked);
+            assert!(matches!(unit.code, Code::Wasm(bytes) if bytes == [0, 97]));
+            assert_eq!(sites, laplacian());
+            assert_eq!(site_code, code);
+        }
+
+        #[test]
         fn two_maps_pass_five_components_through_scratch() {
             let (unit, state, planar) = sweep();
             let unit = emitted(unit, Code::Metal(String::new()));

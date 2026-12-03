@@ -1920,9 +1920,10 @@ pub struct Emitted {
 ///
 /// It is made only by [`EmittedSites::new`], which takes the three parts,
 /// checks the description against that unit and the site code's target
-/// against the unit's code, and keeps them. Its parts are read and never
-/// replaced, so a checked description cannot come to accompany another
-/// unit.
+/// against the unit's code, and keeps them. Its parts are read, or taken
+/// out together by [`EmittedSites::into_parts`], and never replaced. Only
+/// `new` puts parts together, so a checked description cannot come to
+/// accompany another unit.
 ///
 /// The check establishes that the description is consistent with the
 /// unit. It does not establish that the functions compute what the unit
