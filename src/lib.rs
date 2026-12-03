@@ -2843,9 +2843,28 @@ pub mod execution {
 
     /// What a session asks an engine to prepare and execute.
     pub enum Demand<'a> {
-        /// The values of these demands of the provider's program, computed
-        /// together.
-        Values(&'a [c::Demand]),
+        /// The values of `roots`, demands of the provider's program, computed
+        /// together and given in their order.
+        ///
+        /// `updates` holds the declaration of each update whose next value a
+        /// root requests, from the snapshot's accepted program, as an
+        /// advance's update is. A session passes the program's updates;
+        /// another caller may pass just those its roots request. Admission
+        /// finds each requested update's one declaration there, and refuses a
+        /// request, naming it, whose update is missing or declared more than
+        /// once or does not write its State; updates that no root requests
+        /// add nothing. As in an advance, a conditional update's decision is
+        /// evaluated on the entry snapshot before the next values it guards,
+        /// once for all of them, and an invalid decision is a fault.
+        /// Decisions are taken in order of first request, stopping at the
+        /// first that selects a recovery arm, which gives
+        /// [`Candidate::InactiveNext`]; otherwise only the requested values
+        /// and what they depend on are computed. Requesting a next value
+        /// advances nothing, and each attempt decides again.
+        Values {
+            roots: &'a [c::Demand],
+            updates: &'a [c::Update],
+        },
         /// Advance the run by successive updates. The complete checked update
         /// gives its write set, its decision and its recovery arms; a
         /// decision is evaluated before the next values it guards. `until` is
@@ -2857,11 +2876,16 @@ pub mod execution {
             until: Option<c::Node>,
             zones: Option<(c::Expression, c::WorkCount)>,
         },
-        /// A part of one root's value.
+        /// A part of one root's value, with `updates` as for
+        /// [`Demand::Values`].
         ///
         /// Gap: observing, at a version of a program that an accepted edit
         /// replaced, a root that was not prepared before the edit.
-        Observe { root: c::Demand, what: Projection },
+        Observe {
+            root: c::Demand,
+            what: Projection,
+            updates: &'a [c::Update],
+        },
     }
 
     /// An executable procedure, as [`Engine::prepare`] returns it both for
@@ -2979,6 +3003,18 @@ pub mod execution {
         /// An owned projection of a root's value, tagged with the root and
         /// the region and leaves it covers.
         Capture(C),
+        /// A requested next value is inactive: on the entry snapshot, the
+        /// decision of `update` selected recovery arm `arm`. `state` is the
+        /// first request it affects, in request order. It carries no values,
+        /// writes, version advance or recovery commands; the session takes
+        /// the recovery's text and place from the update's declaration, and
+        /// the receipt records the decision's work. Only an advance ends at
+        /// [`Boundary::Recovery`].
+        InactiveNext {
+            update: c::UpdateId,
+            state: c::StateId,
+            arm: u32,
+        },
     }
 
     /// Why an attempt failed, or maintenance between attempts. The States
