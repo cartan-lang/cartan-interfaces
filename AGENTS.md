@@ -12,14 +12,17 @@ specific to this repository.
   older ABI records are no authority for a contract. The
   [interface contracts record](../cartan/docs/records/interface-contracts.md)
   governs.
-- The crate holds plain types and trait signatures, and its only logic checks
-  that a description is well formed. It has no dependencies.
+- The crate holds plain types and trait signatures. Its only logic checks
+  that a description is well formed and, at the device boundary, numbers a
+  unit's entries and chooses the one each launch takes. It has no
+  dependencies.
 - `src/lib.rs` holds every type and trait with its documentation, in reading
   order, and no `impl`. Every `impl`, including the checks, is in
-  `src/checks.rs`. Tests are in `src/tests.rs` and cover only the checks.
-- State only what crosses a boundary: between a compiler and a runtime, and
-  between an application and a runtime. Define each term once, as a type
-  where it can be one, in that type's documentation.
+  `src/checks.rs`. Tests are in `src/tests.rs` and cover only that logic.
+- State only what crosses a boundary: between a compiler and a runtime,
+  between an application and a runtime, and between a runtime and a device.
+  Define each term once, as a type where it can be one, in that type's
+  documentation.
 - A contract must let shared structure be stated once and referred to. Never
   add a form that has to write a shared thing out at each use, or that rules
   out hash-consing or hoisting on either side. Check each addition against
