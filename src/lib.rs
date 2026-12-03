@@ -1801,7 +1801,7 @@ pub struct SiteMap {
     pub results: Vec<SiteResult>,
 }
 
-/// Why [`EmittedSites::new`] refused a description.
+/// Why [`EmittedSites::try_new`] refused a description.
 ///
 /// The check reports the first defect it finds, in the order of these
 /// variants, except that it takes each field in turn from `Field` to
@@ -1920,12 +1920,14 @@ pub struct Emitted {
 /// A unit and the same computation restated one site at a time, emitted
 /// together and checked against each other.
 ///
-/// It is made only by [`EmittedSites::new`], which takes the three parts,
-/// checks the description against that unit and the site code's target
-/// against the unit's code, and keeps them. Its parts are read, or taken
-/// out together by [`EmittedSites::into_parts`], and never replaced. Only
-/// `new` puts parts together, so a checked description cannot come to
-/// accompany another unit.
+/// It is made only by [`EmittedSites::try_new`], which takes the three
+/// parts, checks the description against that unit and the site code's
+/// target against the unit's code, and keeps them, or refuses the
+/// description and hands the unit back in a [`SiteRefusal`];
+/// [`EmittedSites::new`] calls it and drops the unit on a refusal. Its parts
+/// are read, or taken out together by [`EmittedSites::into_parts`], and
+/// never replaced. Only `try_new` puts parts together, so a checked
+/// description cannot come to accompany another unit.
 ///
 /// The check establishes that the description is consistent with the
 /// unit. It does not establish that the functions compute what the unit
@@ -1936,6 +1938,15 @@ pub struct EmittedSites {
     emitted: Emitted,
     sites: Sites,
     code: SiteCode,
+}
+
+/// A description that [`EmittedSites::try_new`] refused: the first defect
+/// it found, and the unit the description was emitted with, handed back
+/// whole so that the unit can still run by its stages. The description and
+/// its code are dropped.
+pub struct SiteRefusal {
+    pub defect: SiteDefect,
+    pub emitted: Emitted,
 }
 
 /// A registered expression in the supplier's accepted program.

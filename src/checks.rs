@@ -2044,24 +2044,33 @@ struct Known {
 impl EmittedSites {
     /// Check a description against the unit it was emitted with, and the
     /// site code's target against the unit's code, and keep the three
-    /// together. A refusal is the first defect in the order [`SiteDefect`]
-    /// states.
-    pub fn new(emitted: Emitted, sites: Sites, code: SiteCode) -> Result<Self, SiteDefect> {
+    /// together; or refuse, with the first defect in the order
+    /// [`SiteDefect`] states, and hand the unit back.
+    pub fn try_new(emitted: Emitted, sites: Sites, code: SiteCode) -> Result<Self, SiteRefusal> {
         let same_target = matches!(
             (&emitted.code, &code),
             (Code::Wasm(_), SiteCode::Wasm(_))
                 | (Code::Metal(_), SiteCode::Metal(_))
                 | (Code::Cuda(_), SiteCode::Cuda(_))
         );
-        if !same_target {
-            return Err(SiteDefect::Target);
+        let checked = if same_target {
+            consistent(&emitted.unit, &sites)
+        } else {
+            Err(SiteDefect::Target)
+        };
+        match checked {
+            Ok(()) => Ok(Self {
+                emitted,
+                sites,
+                code,
+            }),
+            Err(defect) => Err(SiteRefusal { defect, emitted }),
         }
-        consistent(&emitted.unit, &sites)?;
-        Ok(Self {
-            emitted,
-            sites,
-            code,
-        })
+    }
+
+    /// [`EmittedSites::try_new`], dropping the unit on a refusal.
+    pub fn new(emitted: Emitted, sites: Sites, code: SiteCode) -> Result<Self, SiteDefect> {
+        Self::try_new(emitted, sites, code).map_err(|refusal| refusal.defect)
     }
 
     /// The unit, as [`Supplier::unit`] supplies it for the same demands and
@@ -2084,7 +2093,7 @@ impl EmittedSites {
     /// restatement and the functions. A caller can then hand the unit's code
     /// to [`Backend::prepare`] once and keep the description and the site
     /// code beside the checked unit it holds. The parts leave the bundle,
-    /// and only [`EmittedSites::new`] puts parts together again.
+    /// and only [`EmittedSites::try_new`] puts parts together again.
     pub fn into_parts(self) -> (Emitted, Sites, SiteCode) {
         (self.emitted, self.sites, self.code)
     }

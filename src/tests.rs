@@ -2217,6 +2217,30 @@ mod unit {
         }
 
         #[test]
+        fn a_refused_description_hands_its_unit_back() {
+            let refused = |sites: Sites, code: SiteCode| {
+                let unit = emitted(stencil(at(0)), Code::Wasm(vec![0, 97]));
+                let checked = format!("{:?}", unit.unit);
+                let Err(refusal) = EmittedSites::try_new(unit, sites, code) else {
+                    panic!("a refusal")
+                };
+                assert_eq!(format!("{:?}", refusal.emitted.unit), checked);
+                assert!(matches!(refusal.emitted.code, Code::Wasm(bytes) if bytes == [0, 97]));
+                refusal.defect
+            };
+            let wasm = || SiteCode::Wasm(Vec::new());
+            let target = refused(laplacian(), SiteCode::Metal(String::new()));
+            assert_eq!(target, SiteDefect::Target);
+            let mut unnamed = laplacian();
+            unnamed.fields.pop();
+            assert_eq!(refused(unnamed.clone(), wasm()), SiteDefect::Outputs);
+            // `new` refuses alike and keeps only the defect.
+            let unit = emitted(stencil(at(0)), Code::Wasm(Vec::new()));
+            let dropped = EmittedSites::new(unit, unnamed, wasm()).err();
+            assert_eq!(dropped, Some(SiteDefect::Outputs));
+        }
+
+        #[test]
         fn two_maps_pass_five_components_through_scratch() {
             let (unit, state, planar) = sweep();
             let unit = emitted(unit, Code::Metal(String::new()));
