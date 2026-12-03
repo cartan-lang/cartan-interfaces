@@ -2989,3 +2989,45 @@ fn native_launch_dimensions_preserve_the_inner_axes_and_count_every_site() {
     assert_eq!(grid(&[]), Some([1, 1, 1]));
     assert_eq!(ShapeValue::EncodedLength(3).launch_dimensions(), None);
 }
+
+mod backend {
+    use crate::backend::*;
+
+    /// Fast entries follow every stage's own; a stage launches its fast
+    /// entry for exactly the frames that pass its tests, frame by frame.
+    #[test]
+    fn entries_number_fast_entries_after_stages_and_choose_by_frame() {
+        use crate::{FastEntry, FrameTest, FrameValue, Stage, Unit};
+        let stage = |entry: &str, fast: Option<&str>| Stage {
+            entry: entry.into(),
+            fast: fast.map(|fast| FastEntry {
+                entry: fast.into(),
+                tests: vec![FrameTest::Equal(
+                    FrameValue::Word(0),
+                    FrameValue::Constant(0),
+                )],
+            }),
+            ..Stage::default()
+        };
+        let unit = Unit {
+            stages: vec![
+                stage("a", Some("a_fast")),
+                stage("b", None),
+                stage("a", Some("a_fast")),
+            ],
+            ..Unit::default()
+        };
+        let entries = Entries::of(&unit);
+        assert_eq!(entries.names(), ["a", "b", "a", "a_fast", "a_fast"]);
+        let stages: Vec<_> = (0..5).map(|at| entries.stage(at)).collect();
+        assert_eq!(stages, [0, 1, 2, 0, 2]);
+        for (stage, passing, failing) in [(0, 3, 0), (1, 1, 1), (2, 4, 2)] {
+            for _ in 0..2 {
+                assert_eq!(entries.launched(stage, &[0]), passing);
+                assert_eq!(entries.launched(stage, &[1]), failing);
+            }
+        }
+        // A word the frame lacks fails the test.
+        assert_eq!(entries.launched(0, &[]), 0);
+    }
+}

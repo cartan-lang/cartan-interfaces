@@ -11,6 +11,8 @@
 //! runtime. What lies inside either is not stated here, so any compiler can
 //! implement [`Supplier`] for the same runtime. What an application asks of
 //! a runtime is not stated either, while both live in one repository.
+//! [`backend`] states what a runtime asks of the device that runs a
+//! target's code.
 //!
 //! The boundary between the shared application and a frontend is stated
 //! here and agreed before a frontend in another repository depends on it.
@@ -2261,6 +2263,190 @@ pub enum Stop {
     Invariant,
     /// A device or its driver failed.
     Device,
+}
+
+// ===========================================================================
+// Backend: a target's device for the runtime
+// ===========================================================================
+
+pub mod backend {
+    //! The interface a target backend offers the runtime.
+
+    use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target};
+
+    /// Code prepared for one unit, as the backend numbers it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Prepared(pub u32);
+
+    /// A submitted launch, numbered in submission order from 1.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub struct Submitted(pub u64);
+
+    /// The entry points a unit's code exports, numbered as a backend numbers
+    /// its kernels: each stage's own entry in stage order, then each stage's
+    /// fast entry. Stages may share an entry; each still has its own number.
+    #[derive(Clone, Debug, Default)]
+    pub struct Entries {
+        pub(crate) names: Vec<String>,
+        /// The stage each entry belongs to.
+        pub(crate) stages: Vec<usize>,
+        pub(crate) fast: Vec<Option<(usize, FastEntry)>>,
+    }
+
+    /// Runs code for one target in memories that the runtime sub-allocates.
+    ///
+    /// The backend runs launches in submission order, so each sees the storage
+    /// contents that order gives it, including through a range handed out again
+    /// after its holders drop.
+    ///
+    /// The backend owns submitted frames and extents and keeps their memory and
+    /// prepared code usable until retirement. Backend-owned scratch such as frame
+    /// buffers and transfers must also be ordered or private to the launch.
+    /// The runtime reads, writes, grows and replaces backend memory only with
+    /// nothing in flight.
+    pub trait Backend {
+        fn target(&self) -> Target;
+
+        /// The host's elapsed time: a monotonic reading from an origin fixed for
+        /// this backend, which is where the runtime and a session take every
+        /// duration they report or pace themselves by. It is the host's clock
+        /// and not a device's timestamps. Readings never decrease, and two in
+        /// succession may be equal; those of different backends are not
+        /// compared.
+        fn now(&self) -> std::time::Duration;
+
+        /// The numerical memories this backend provides. The first is where a
+        /// Param or State is copied when switching numerical backends. Runtime
+        /// provides Host memory itself.
+        fn memories(&self) -> Vec<Memory>;
+
+        /// Bytes at the start of a memory that the runtime never hands out.
+        fn reserved(&self, memory: Memory) -> u64;
+
+        /// The least alignment of a region's start in a memory: the device's
+        /// memory transaction size, so that rows a kernel reads start on one.
+        fn alignment(&self, _memory: Memory) -> u64 {
+            8
+        }
+
+        /// A memory's size in bytes.
+        fn memory_bytes(&self, memory: Memory) -> u64;
+
+        /// Grow a memory, or replace it with a larger one, so that it holds at
+        /// least `bytes`, keeping its contents. Nothing is in flight. Returns
+        /// Ok(false) for allocation exhaustion, preserving the existing memory.
+        /// Device or copy failures return a fault; failed growth never advertises
+        /// more capacity or discards the previous contents.
+        fn grow(&mut self, memory: Memory, bytes: u64) -> Result<bool, Fault>;
+
+        /// Prepare the code of a checked unit, refusing code that breaks the
+        /// target's convention before any stage runs.
+        fn prepare(&mut self, unit: &Checked, code: Code) -> Result<Prepared, CodeRefusal>;
+
+        /// Release a unit's prepared code: the runtime never submits it again.
+        /// Nothing is in flight. A backend that cannot free the code at once
+        /// frees it later, while what it holds stays bounded.
+        fn release(&mut self, prepared: Prepared);
+
+        /// How many units' code the backend holds, counting released code it
+        /// has not yet freed.
+        fn code_held(&self) -> usize;
+
+        /// Submit one stage of prepared code with its frame words, over its
+        /// extent if it has one. With `keep`, [`Backend::wait`] returns the
+        /// frame as the stage leaves it.
+        fn submit(
+            &mut self,
+            prepared: Prepared,
+            stage: usize,
+            frame: &[u64],
+            extent: Option<&ShapeValue>,
+            keep: bool,
+        ) -> Submitted;
+
+        /// Wait until this launch and every earlier one has completed, and
+        /// return the frame it kept, or nothing if it kept none. An error also
+        /// retires every launch through this ticket. A kept frame stays until
+        /// [`Backend::finish`], so a launch may be waited for again.
+        fn wait(&mut self, launch: Submitted) -> Result<Vec<u64>, Fault>;
+
+        /// Wait until every submitted launch has completed, and drop every kept
+        /// frame. On error every submitted use is still retired before return.
+        fn finish(&mut self) -> Result<(), Fault>;
+
+        /// How many times the runtime has had to wait for a launch in flight.
+        fn waits(&self) -> u64;
+
+        /// Copy bytes out of a memory. Nothing is in flight. On failure the
+        /// destination is unspecified and must not be decoded or published.
+        fn read(&self, memory: Memory, offset: u64, bytes: &mut [u8]) -> Result<(), Fault>;
+
+        /// Copy bytes into a memory. Nothing is in flight. Success establishes
+        /// completion; a failed write must not be accepted as a new value.
+        fn write(&mut self, memory: Memory, offset: u64, bytes: &[u8]) -> Result<(), Fault>;
+    }
+
+    /// Why a backend refused a unit's code.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CodeRefusal {
+        /// The code is for another target.
+        OtherTarget,
+        /// A native text artifact disagrees with its checked unit or is malformed.
+        Host(HostDefect),
+        /// The engine could not compile the code.
+        Malformed { detail: String },
+        /// An import is outside the target convention or has a wrong signature.
+        Import { module: String, name: String },
+        /// The module does not import its memory.
+        NoMemory,
+        /// The module has a start function.
+        StartFunction,
+        /// The module initializes memory while it is being instantiated.
+        ActiveData,
+        /// A stage's entry point is not exported.
+        MissingEntry { entry: String },
+        /// A stage's entry point does not have the target's signature.
+        EntrySignature { entry: String },
+        /// The engine could not instantiate the module.
+        Instantiation { detail: String },
+        /// A slot names a memory the backend does not provide.
+        Memory { memory: Memory },
+        /// A stage's frame is larger than the backend can pass.
+        Frame { entry: String, words: u32 },
+    }
+
+    /// The backend operation that failed.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Operation {
+        Prepare,
+        Release,
+        Stage(String),
+        /// The device reported a failure for the group without identifying a stage.
+        Stages(Vec<String>),
+        Read(Memory),
+        Write(Memory),
+        Grow(Memory),
+    }
+
+    /// A backend operation that failed: code violated its description, or the
+    /// device failed.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Fault {
+        pub operation: Operation,
+        pub detail: String,
+        pub cause: Cause,
+    }
+
+    /// Whose failure a fault is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Cause {
+        /// Compiled code broke a promise its description makes, such as reading
+        /// outside its storage: the supplier's defect.
+        Code,
+        /// The device or its driver failed, or a resource for the launch could
+        /// not be had.
+        Device,
+    }
 }
 
 // ===========================================================================

@@ -1,6 +1,7 @@
 //! Implementations of the contract types: accessors and structural
 //! validation.
 
+use super::backend::{Backend, Cause, CodeRefusal, Entries, Fault, Prepared, Submitted};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -2446,5 +2447,134 @@ fn leaf_most(
             Layout::Repeat { part, count, .. } if place < u64::from(*count) => *part,
             _ => return None,
         };
+    }
+}
+
+// Backend: a target's device for the runtime
+
+impl Entries {
+    pub fn of(unit: &Unit) -> Self {
+        let mut names: Vec<String> = unit
+            .stages
+            .iter()
+            .map(|stage| stage.entry.clone())
+            .collect();
+        let mut stages: Vec<usize> = (0..unit.stages.len()).collect();
+        let mut fast = Vec::with_capacity(unit.stages.len());
+        for (index, stage) in unit.stages.iter().enumerate() {
+            fast.push(stage.fast.as_ref().map(|entry| {
+                names.push(entry.entry.clone());
+                stages.push(index);
+                (names.len() - 1, entry.clone())
+            }));
+        }
+        Self {
+            names,
+            stages,
+            fast,
+        }
+    }
+
+    /// Every entry, by its number.
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The stage an entry belongs to.
+    pub fn stage(&self, entry: usize) -> usize {
+        self.stages[entry]
+    }
+
+    /// The number of the entry a stage launches with these frame words: its
+    /// fast entry where the frame passes every one of that entry's tests,
+    /// and otherwise its own, which is correct for every frame.
+    pub fn launched(&self, stage: usize, frame: &[u64]) -> usize {
+        match &self.fast[stage] {
+            Some((at, fast)) if fast.holds(frame) => *at,
+            _ => stage,
+        }
+    }
+}
+
+impl<B: Backend + ?Sized> Backend for Box<B> {
+    fn target(&self) -> Target {
+        (**self).target()
+    }
+
+    fn now(&self) -> std::time::Duration {
+        (**self).now()
+    }
+
+    fn memories(&self) -> Vec<Memory> {
+        (**self).memories()
+    }
+
+    fn reserved(&self, memory: Memory) -> u64 {
+        (**self).reserved(memory)
+    }
+
+    fn alignment(&self, memory: Memory) -> u64 {
+        (**self).alignment(memory)
+    }
+
+    fn memory_bytes(&self, memory: Memory) -> u64 {
+        (**self).memory_bytes(memory)
+    }
+
+    fn grow(&mut self, memory: Memory, bytes: u64) -> Result<bool, Fault> {
+        (**self).grow(memory, bytes)
+    }
+
+    fn prepare(&mut self, unit: &Checked, code: Code) -> Result<Prepared, CodeRefusal> {
+        (**self).prepare(unit, code)
+    }
+
+    fn release(&mut self, prepared: Prepared) {
+        (**self).release(prepared)
+    }
+
+    fn code_held(&self) -> usize {
+        (**self).code_held()
+    }
+
+    fn submit(
+        &mut self,
+        prepared: Prepared,
+        stage: usize,
+        frame: &[u64],
+        extent: Option<&ShapeValue>,
+        keep: bool,
+    ) -> Submitted {
+        (**self).submit(prepared, stage, frame, extent, keep)
+    }
+
+    fn wait(&mut self, launch: Submitted) -> Result<Vec<u64>, Fault> {
+        (**self).wait(launch)
+    }
+
+    fn finish(&mut self) -> Result<(), Fault> {
+        (**self).finish()
+    }
+
+    fn waits(&self) -> u64 {
+        (**self).waits()
+    }
+
+    fn read(&self, memory: Memory, offset: u64, bytes: &mut [u8]) -> Result<(), Fault> {
+        (**self).read(memory, offset, bytes)
+    }
+
+    fn write(&mut self, memory: Memory, offset: u64, bytes: &[u8]) -> Result<(), Fault> {
+        (**self).write(memory, offset, bytes)
+    }
+}
+
+impl Fault {
+    /// How the run stops for this fault.
+    pub fn stop(&self) -> Stop {
+        match self.cause {
+            Cause::Code => Stop::Invariant,
+            Cause::Device => Stop::Device,
+        }
     }
 }
