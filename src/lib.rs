@@ -1370,12 +1370,23 @@ pub enum Code {
     /// has no `memory.grow` instruction, in any function and whatever its
     /// operand. It keeps no other state in its instance that the runtime
     /// cannot both preserve and account for: no table of its own that it
-    /// grows or changes, no mutable global, and no `data.drop` or
-    /// `elem.drop` of a segment it keeps. Immutable globals, and passive data
-    /// it does not drop, are allowed. Preparation first validates the module
-    /// under the WebAssembly features the target supports, refusing an
-    /// invalid one as malformed, and then checks this convention, before
-    /// instantiating the module or issuing any launch.
+    /// grows or changes, no mutable global, no `data.drop` or `elem.drop` of
+    /// a segment it keeps, and no WebAssembly GC. An immutable binding could
+    /// reach mutable GC storage, and a GC allocation is storage no account
+    /// prices, so the module has no struct or array type and no instruction
+    /// that GC adds, whether used or not: none in a type nothing refers to,
+    /// in a function nothing calls, or in any constant expression, such as
+    /// an initializer or an expression of a segment the module keeps.
+    /// Immutable globals, function references, recursive type groups that
+    /// hold only function types, and passive data the module does not drop,
+    /// which `memory.init` may copy into memory, are allowed.
+    ///
+    /// Preparation first validates the module under the WebAssembly features
+    /// the target supports, refusing an invalid one as malformed, and then
+    /// checks this convention, before compiling or instantiating the module
+    /// or issuing any launch. GC counts as supported for validation even
+    /// where the engine could not run it, so that every engine refuses a
+    /// module that uses it for the same reason.
     ///
     /// Each stage is exported under its entry-point name as a function taking
     /// one 32-bit integer and returning nothing. The argument is the byte
@@ -2669,7 +2680,11 @@ pub mod backend {
         ActiveData,
         /// The module keeps state in its own instance, which `feature` names,
         /// that survives a call and that the target cannot both preserve and
-        /// account for.
+        /// account for. `"WebAssembly GC"` names any use of GC that
+        /// [`Code::Wasm`] refuses, for both of its risks: GC storage could
+        /// hold mutable state that an immutable binding reaches across calls,
+        /// and any GC allocation, kept or temporary, is storage no account
+        /// prices.
         UnmanagedInstanceState { feature: String },
         /// A stage's entry point is not exported.
         MissingEntry { entry: String },
