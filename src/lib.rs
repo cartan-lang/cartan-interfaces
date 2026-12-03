@@ -2711,7 +2711,8 @@ pub mod execution {
     //! storage for it, [`Engine::execute`] runs one [`Slice`] of it and
     //! reports [`Progress`], and [`Engine::resume`] continues an attempt that
     //! stopped to measure a size. Nothing an attempt computes is published
-    //! until the session publishes its [`Candidate`].
+    //! until the session publishes its [`Candidate`]. Between attempts,
+    //! [`Engine::maintain`] reclaims the code a device set aside.
     //!
     //! This module's [`Demand`] and [`Fault`] are not the crate's
     //! [`Demand`](crate::Demand), a computation requested of a supplier, or
@@ -2898,6 +2899,12 @@ pub mod execution {
         Provider(c::Report),
         /// The device refused the code or failed to prepare it.
         Device(c::Report),
+        /// The demand needs code prepared anew on the device, which holds
+        /// more released code awaiting reclaim than live code: `reclaimable`
+        /// units of it. At a quiescent boundary, [`Engine::maintain`]
+        /// reclaims it, and preparation can be tried again. Plans already
+        /// prepared and preparations already cached stay usable.
+        MaintenanceRequired { reclaimable: usize },
     }
 
     /// The record of one attempt. Clones share one record: the same counters
@@ -2918,8 +2925,9 @@ pub mod execution {
         fn visit_launches(&self, visit: &mut dyn FnMut(u32));
 
         /// The attempt as JSON: its procedure, what it issued and retired,
-        /// and its counters. A refused submission is recorded as refused,
-        /// and a failure after issue keeps what was issued.
+        /// every fault its device reported with its scope, and its counters.
+        /// A refused submission is recorded as refused, and a failure after
+        /// issue keeps what was issued.
         fn write_execution_json(&self, out: &mut dyn io::Write) -> io::Result<()>;
     }
 
@@ -2973,13 +2981,15 @@ pub mod execution {
         Capture(C),
     }
 
-    /// Why an attempt failed. The States and held values it started from are
-    /// as they were, unless `entry_intact` is false.
+    /// Why an attempt failed, or maintenance between attempts. The States
+    /// and held values on entry are as they were, unless `entry_intact` is
+    /// false.
     pub struct Fault {
         pub stop: c::Stop,
         pub diagnostic: c::Report,
-        /// False when the attempt lost the sole backing of a value it started
-        /// from.
+        /// Whether every value held on entry still has a usable backing: for
+        /// an attempt, each value it started from; for maintenance, each value
+        /// the account held. A valid copy that survives keeps a value usable.
         pub entry_intact: bool,
     }
 
@@ -3025,10 +3035,10 @@ pub mod execution {
 
     /// One account of run storage as it stands: its live limit, the bytes
     /// charged to it, the bytes granted beyond those charges, the most it
-    /// has had charged, and how many times its work has waited for a launch
-    /// in flight. `by_memory` gives the bytes charged and the bytes granted
-    /// beyond them for each memory, where a memory is an actual owner of
-    /// backing in this engine.
+    /// has had charged at once where that is known, and how many times its
+    /// work has waited for a launch in flight. `by_memory` gives the bytes
+    /// charged and the bytes granted beyond them for each memory, where a
+    /// memory is an actual owner of backing in this engine.
     ///
     /// The account covers every allocation of its runs, on each device and
     /// in host storage, including unspent grants, candidate pieces,
@@ -3037,13 +3047,31 @@ pub mod execution {
     /// capacity and not also the values within it. Overhead of a driver or
     /// of the engine that it cannot attribute to a run is outside the
     /// account.
+    ///
+    /// `high_water` is observed: the device's observed peak over an
+    /// interval, combined with the account's other charges held fixed over
+    /// it. Separate maxima for each memory do not give it, and a
+    /// reservation is never an observation. It is known while every
+    /// interval that could have set a record was observed; a proven ceiling
+    /// at or below the record shows that an unobserved interval set none.
+    /// Once an interval that could have exceeded the record goes unobserved,
+    /// it is `None` for the rest of the account's life. A finite bound for
+    /// admitting work is not an observation.
     pub struct AccountView<M> {
         pub limit: u64,
         pub charged: u64,
         pub reserved_extra: u64,
-        pub high_water: u64,
+        pub high_water: Option<u64>,
         pub by_memory: Vec<(M, u64, u64)>,
         pub waits: u64,
+    }
+
+    /// What [`Engine::maintain`] did.
+    pub enum Maintenance {
+        /// Maintenance succeeded: what was due is done.
+        Complete,
+        /// The device was in use, and nothing changed.
+        Busy,
     }
 
     /// The engine that prepares and executes a session's demands on one
@@ -3085,6 +3113,18 @@ pub mod execution {
         /// against the limit then in force.
         fn limit_memory(&self, account: &Self::Account, bytes: u64);
 
+        /// Reclaim, between attempts, the code the device set aside when
+        /// code was released, so that preparation is admitted again. It
+        /// needs no plan, snapshot or attempt and gives no receipt. It checks
+        /// that `account` is its own, and answers [`Maintenance::Busy`] while
+        /// the device is in use; otherwise it obtains one grant from the
+        /// account's ledger for the compaction due, and compacts. A refusal
+        /// for headroom under the limit, a bound the device cannot give and
+        /// allocation exhaustion fail with [`c::Stop::Shortage`]. A busy
+        /// answer or a refusal for headroom changes no backing. Neither
+        /// preparing nor dropping anything compacts.
+        fn maintain(&self, account: &Self::Account) -> Result<Maintenance, Fault>;
+
         /// Admit `demand` on `entry`, choose its schedule or follow `forced`,
         /// and prepare it, without allocating run storage. Admission looks
         /// only at the roots' identities, the program's declared facts and
@@ -3093,6 +3133,13 @@ pub mod execution {
         /// the target and the roots; a procedure owns the code prepared for
         /// it. Its work runs on at most `worker_cap` workers. A forced pin
         /// that does not apply refuses the demand, and no work is issued.
+        ///
+        /// Before preparing code anew on its device, the engine releases what
+        /// is due, first any preparation that only its cache holds, and
+        /// counts the live prepared code: what surviving plans and attempts
+        /// hold and what it chose for this plan. A unit with host code is not
+        /// counted. Where the device holds more released code than live code,
+        /// it refuses with [`PrepareError::MaintenanceRequired`].
         fn prepare(
             &self,
             graph: &dyn Provider,
@@ -3107,10 +3154,19 @@ pub mod execution {
         /// checking the account's occupancy, other attempts included, at
         /// once.
         ///
-        /// Decide: how a grant covers growth beyond the bytes asked, as when
-        /// a device rounds a memory up or keeps the old one while copying
-        /// it. Meanwhile growth of unknown size under a limit is refused, and
-        /// storage already charged stays usable.
+        /// A grant covers the whole increase a device bounds, rounding and
+        /// the overlap of old and new storage included, under the same lock
+        /// as the account's other holdings and grants. For each owner and the
+        /// same outstanding device work, the reservation rises to the greater
+        /// of the peak already funded and the current occupancy plus the new
+        /// bound; once that work can allocate no more, the actual occupancy
+        /// is reconciled and surplus headroom released. Charges are
+        /// reconciled after every device operation tried, including one
+        /// refused or out of memory. Under a limit, growth whose size or
+        /// whose current occupancy is unknown is refused, and storage already
+        /// charged stays usable for work that needs no more. Bytes known to
+        /// be quarantined stay charged, and uncertain obligations stay
+        /// covered by their claims, until their disposition is established.
         fn reserve(
             &self,
             account: &Self::Account,
