@@ -2540,12 +2540,12 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
     fn submit(
         &mut self,
         prepared: Prepared,
-        stage: usize,
+        entry: usize,
         frame: &[u64],
         extent: Option<&ShapeValue>,
         keep: bool,
     ) -> Submitted {
-        (**self).submit(prepared, stage, frame, extent, keep)
+        (**self).submit(prepared, entry, frame, extent, keep)
     }
 
     fn wait(&mut self, launch: Submitted) -> Result<Vec<u64>, Fault> {

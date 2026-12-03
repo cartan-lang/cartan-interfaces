@@ -2352,13 +2352,17 @@ pub mod backend {
         /// has not yet freed.
         fn code_held(&self) -> usize;
 
-        /// Submit one stage of prepared code with its frame words, over its
-        /// extent if it has one. With `keep`, [`Backend::wait`] returns the
-        /// frame as the stage leaves it.
+        /// Submit one stage of prepared code at `entry`, numbered as
+        /// [`Entries`] numbers the unit's entries, with its frame words, over
+        /// its extent if it has one. The entry is the stage's own or, for a
+        /// frame that passes its tests, the stage's fast entry, as
+        /// [`Entries::launched`] chooses; the backend runs the entry it is
+        /// given and takes the stage from [`Entries::stage`]. With `keep`,
+        /// [`Backend::wait`] returns the frame as the stage leaves it.
         fn submit(
             &mut self,
             prepared: Prepared,
-            stage: usize,
+            entry: usize,
             frame: &[u64],
             extent: Option<&ShapeValue>,
             keep: bool,
