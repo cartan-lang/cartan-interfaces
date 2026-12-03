@@ -1365,14 +1365,17 @@ pub enum Code {
     /// The module has no start function. It may define functions it does
     /// not export. All unit slots use `Memory::Linear`.
     ///
-    /// State that survives a call lives only in the imported memory. The
-    /// module defines no memory and has no `memory.grow` instruction, in any
-    /// function and whatever its operand. It keeps no other state in its
-    /// instance that the runtime can neither preserve nor price, such as a
-    /// mutable global or a table of its own, and drops no data or element
-    /// segment that it keeps. Preparation refuses a module that is not
-    /// valid WebAssembly as malformed, and only then a valid one that breaks
-    /// this convention, before compiling or instantiating it.
+    /// In the present convention, mutable run state that survives a call
+    /// lives only in the imported memory. The module defines no memory and
+    /// has no `memory.grow` instruction, in any function and whatever its
+    /// operand. It keeps no other state in its instance that the runtime
+    /// cannot both preserve and account for: no table of its own that it
+    /// grows or changes, no mutable global, and no `data.drop` or
+    /// `elem.drop` of a segment it keeps. Immutable globals, and passive data
+    /// it does not drop, are allowed. Preparation first validates the module
+    /// under the WebAssembly features the target supports, refusing an
+    /// invalid one as malformed, and then checks this convention, before
+    /// instantiating the module or issuing any launch.
     ///
     /// Each stage is exported under its entry-point name as a function taking
     /// one 32-bit integer and returning nothing. The argument is the byte
@@ -2280,9 +2283,11 @@ pub enum Stop {
     Binding(Node),
     /// The unit references memory not configured by this runtime.
     Unplaced(Memory),
-    /// Compiled code violated its description, for example by failing to
-    /// produce a declared shape value. This is a code generator defect, not a
-    /// program outcome.
+    /// A contract was violated. Compiled code broke its description, for
+    /// example by failing to produce a declared shape value, which is a code
+    /// generator defect; or an engine's caller broke the engine's contract,
+    /// as by passing it another engine's account, and the diagnostic
+    /// identifies the caller. Neither is a program outcome.
     Invariant,
     /// A device or its driver failed.
     Device,
@@ -2297,7 +2302,9 @@ pub mod backend {
 
     use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target};
 
-    /// Code prepared for one unit, as the backend numbers it.
+    /// Code prepared for one unit, as the backend numbers it. A number whose
+    /// code has become unusable fails explicitly, and never stands for other
+    /// code.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Prepared(pub u32);
 
@@ -2357,10 +2364,13 @@ pub mod backend {
     pub enum FaultScope<'a> {
         /// The one launch that failed.
         Ticket(Submitted),
-        /// A batch that failed as one, by its exact membership, borrowed for
-        /// the call of the sink. A launch between two members that is not
-        /// itself a member is outside it. The failure belongs to the batch,
-        /// and names no culprit within it.
+        /// A batch that failed as one: its exact membership, a nonempty set
+        /// of distinct accepted tickets of one settlement group, lent for the
+        /// call of the sink. Its order means nothing, so that the backend can
+        /// lend the membership it holds without sorting it, and a canonical
+        /// rendering may sort it. It need not be contiguous: a launch between
+        /// two members that is not itself a member is outside it. The failure
+        /// belongs to the batch, and names no culprit within it.
         Batch(&'a [Submitted]),
         /// The whole backend, for a fault with no narrower evidence, such as
         /// the loss of the device's context.
@@ -2368,7 +2378,16 @@ pub mod backend {
     }
 
     /// What a backend reports to the sink of [`Backend::submit`],
-    /// [`Backend::wait`] or [`Backend::finish`], as it learns it.
+    /// [`Backend::wait`] or [`Backend::finish`].
+    ///
+    /// Any of them may report [`DeviceEvent::Issued`] or
+    /// [`DeviceEvent::Unconfirmed`] for launches it hands to the device: a
+    /// submission for its own launch and for those accepted earlier, even
+    /// when it then refuses its own. Only settlement reports a fault: once,
+    /// from the first wait or finish that has the evidence and whose settled
+    /// launches intersect the fault's scope, or, for a fault of the whole
+    /// backend, from the next settlement. Finding a fault sooner never brings
+    /// its report forward.
     ///
     /// An accepted launch with neither [`DeviceEvent::Issued`] nor
     /// [`DeviceEvent::Unconfirmed`] by the time it is settled issued nothing.
@@ -2418,9 +2437,13 @@ pub mod backend {
     /// own, such as frame arenas, staging and kept frames. It charges each
     /// byte of run storage it holds to one owner: a memory that
     /// [`Backend::memories`] returns, or [`Memory::Host`] for host storage.
-    /// It answers its resource queries for every owner from one consistent
-    /// state. Overhead of an allocator, a driver or the runtime that cannot
-    /// be attributed to a run is outside them.
+    /// The resource queries apply to these owners, each visited once in
+    /// pricing, and the backend answers them all from one consistent state.
+    /// Overhead of an allocator, a driver or the runtime that cannot be
+    /// attributed to a run is outside them. A query outside its domain is
+    /// the caller's misuse and has no answer to use: a unit that names a
+    /// memory the backend does not provide is
+    /// [`Stop::Unplaced`](crate::Stop::Unplaced) before admission.
     ///
     /// Submitting, waiting and finishing may each hand work to the device,
     /// and each takes `events`, a synchronous sink that the backend calls
@@ -2461,8 +2484,9 @@ pub mod backend {
         /// [`Backend::memories`] returns, and not of Host memory that the
         /// runtime provides or host staging that the backend does not list.
         ///
-        /// A generation attests that the arena stays available and continuous
-        /// through device operations. Growth or compaction that keeps every
+        /// A generation attests that the arena's spans stay available and
+        /// continuous through device operations, and never separately that
+        /// prepared code is valid. Growth or compaction that keeps every
         /// existing span keeps it, and a fault scoped to scratch or a transfer
         /// can leave it usable. The backend revokes it for good once its
         /// spans can no longer be offered safely, or on evidence that their
@@ -2481,10 +2505,16 @@ pub mod backend {
         fn arena_generation(&self, memory: Memory) -> Option<u64>;
 
         /// Grow a memory, or replace it with a larger one, so that it holds at
-        /// least `bytes`, keeping its contents. Nothing is in flight. Returns
-        /// Ok(false) for allocation exhaustion, preserving the existing memory.
-        /// Device or copy failures return a fault; failed growth never advertises
-        /// more capacity or discards the previous contents.
+        /// least `bytes`, keeping its contents. Nothing is in flight. Ok(true)
+        /// certifies the requested usable capacity and keeps every existing
+        /// span. Ok(false) is allocation exhaustion, leaving the previous
+        /// usable memory, its contents and its generation intact. A device or
+        /// copy failure returns a fault, which never claims a capacity
+        /// increase: where the memory's generation survives, its existing
+        /// spans remain usable, and lost or unprovable usability revokes it for
+        /// good. Either way the runtime reconciles reservations and retained
+        /// allocations, stranded buffers and independently usable copies
+        /// included.
         fn grow(&mut self, memory: Memory, bytes: u64) -> Result<bool, Fault>;
 
         /// Prepare the code of a checked unit, refusing code that breaks the
@@ -2506,11 +2536,15 @@ pub mod backend {
 
         /// Reclaim the code in a memory that [`Backend::release`] deferred.
         /// Nothing is in flight. Returns Ok(true) on success, including when
-        /// nothing was due, and Ok(false) for allocation exhaustion; either way
-        /// the memory keeps its reserved prefix, capacity and contents, and
-        /// each unit still prepared keeps its number and the state its code
-        /// keeps under the target's convention. A failed operation returns a
-        /// fault.
+        /// nothing was due, and Ok(false) for allocation exhaustion, with the
+        /// previous usable state intact. On either, the memory keeps its
+        /// reserved prefix, usable capacity, contents and the generation of
+        /// every surviving span, each unit still prepared keeps its number and
+        /// observable state, and the backend's clock keeps its origin. Any
+        /// other failure returns a fault. A rebuild that fails recoverably
+        /// changes nothing, since the backend builds, rebinds and copies into
+        /// a private replacement and swaps it in only on full success; a fault
+        /// from genuine loss of the device may revoke the arena.
         fn compact(&mut self, memory: Memory) -> Result<bool, Fault>;
 
         /// Submit one stage of prepared code at `entry`, numbered as
@@ -2548,12 +2582,9 @@ pub mod backend {
         ///
         /// The wait fails if a failure covers any launch of the current group
         /// through `ticket`, as a batch that intersects them does, and then
-        /// leaves no usable frame in `kept`. Settlement reports a fault once,
-        /// from the first call whose launches intersect its scope and that has
-        /// the evidence, or from the next call for a fault of the whole
-        /// backend. A fault found sooner, while reaping other work, waits for
-        /// that call, and a launch already reported failed still fails a later
-        /// wait.
+        /// leaves no usable frame in `kept`. A launch already reported failed
+        /// still fails a later wait; [`DeviceEvent`] says when each fault is
+        /// reported.
         fn wait(
             &mut self,
             ticket: Submitted,
@@ -2637,8 +2668,8 @@ pub mod backend {
         /// The module initializes memory while it is being instantiated.
         ActiveData,
         /// The module keeps state in its own instance, which `feature` names,
-        /// that survives a call and that the target can neither preserve nor
-        /// price.
+        /// that survives a call and that the target cannot both preserve and
+        /// account for.
         UnmanagedInstanceState { feature: String },
         /// A stage's entry point is not exported.
         MissingEntry { entry: String },
@@ -2741,8 +2772,13 @@ pub mod execution {
     ///
     /// Two providers whose scopes and emission options are equal give the
     /// same artifact for the same roots and target. An engine therefore
-    /// caches each artifact once, by those four, and asks a provider for it
-    /// once.
+    /// caches each artifact by those four, the roots in order, and asks a
+    /// provider for it once each time it caches it. Preparations share the
+    /// cached artifact: a surviving preparation needs neither a lookup nor
+    /// preparing again, and releasing only its code on the device keeps the
+    /// artifact and its code, from which a new preparation is made without
+    /// asking again. Only evicting the artifact lets the engine ask again,
+    /// and a refusal is not cached as an artifact.
     pub trait Provider {
         /// The identity of the accepted program, which gives the roots their
         /// meaning. An edit that changes what any root computes changes the
@@ -2860,7 +2896,11 @@ pub mod execution {
         /// first that selects a recovery arm, which gives
         /// [`Candidate::InactiveNext`]; otherwise only the requested values
         /// and what they depend on are computed. Requesting a next value
-        /// advances nothing, and each attempt decides again.
+        /// advances nothing. Within an attempt, the next values of one update
+        /// share its decision, reused only while the inputs it depends on
+        /// remain valid; a resumption continues the same attempt. Each
+        /// independent attempt decides again, including one whose candidate
+        /// the session does not publish.
         Values {
             roots: &'a [c::Demand],
             updates: &'a [c::Update],
@@ -3038,14 +3078,23 @@ pub mod execution {
             candidate: Candidate<E::Value, E::Capture>,
             receipt: E::Receipt,
         },
-        /// A stage settled a shape value that a later allocation depends on,
-        /// and the attempt stopped before any allocation or issue that
-        /// depends on it. `measured` gives each shape value settled, by the
+        /// The attempt stopped for more storage: a stage settled a shape
+        /// value that a later allocation depends on, and the attempt stopped
+        /// before any allocation or issue that depends on it; or its grant
+        /// fell short by a finite amount before a submission. The attempt
+        /// keeps its receipt, the grants covering work already accepted, the
+        /// slots it provisioned, the frame it resolved, its measured facts and
+        /// its decisions. `measured` gives each shape value settled, by the
         /// content digest of its checked unit and its [`c::ShapeRef`], which
-        /// is local to that unit. `required_total_bytes` is the attempt's
-        /// revised requirement, in absolute bytes. A grant for the shortfall
-        /// lets [`Engine::resume`] continue past the measurement, which is
-        /// never repeated; [`Engine::retire`] ends the attempt instead.
+        /// is local to that unit, and may be empty. `required_total_bytes` is
+        /// the attempt's revised requirement, in absolute bytes. A grant for
+        /// the shortfall, extended against the current occupancy and
+        /// outstanding obligations, lets [`Engine::resume`] continue the same
+        /// operation, priced again if its owner's state changed; no issue or
+        /// measurement is repeated. [`Engine::retire`] ends the attempt
+        /// instead. Where no bound is known for genuinely additional storage,
+        /// no finite grant can cover it, and the attempt fails with
+        /// [`c::Stop::Shortage`].
         Need {
             from: SnapshotId,
             continuation: E::Continuation,
@@ -3106,7 +3155,8 @@ pub mod execution {
     pub enum Maintenance {
         /// Maintenance succeeded: what was due is done.
         Complete,
-        /// The device was in use, and nothing changed.
+        /// The physical owner that maintenance needs to quiesce was in use,
+        /// and nothing changed.
         Busy,
     }
 
@@ -3151,24 +3201,38 @@ pub mod execution {
 
         /// Reclaim, between attempts, the code the device set aside when
         /// code was released, so that preparation is admitted again. It
-        /// needs no plan, snapshot or attempt and gives no receipt. It checks
-        /// that `account` is its own, and answers [`Maintenance::Busy`] while
-        /// the device is in use; otherwise it obtains one grant from the
+        /// needs no plan, snapshot or attempt and gives no receipt. Neither
+        /// preparing nor dropping anything compacts.
+        ///
+        /// It first checks that `account` is its own, before consulting a
+        /// ledger or borrowing the device. Another engine's account is the
+        /// caller's misuse: it fails with [`c::Stop::Invariant`], a
+        /// diagnostic that identifies the caller, and `entry_intact` true,
+        /// having admitted nothing, changed no backing and observed nothing
+        /// of the other engine's holdings.
+        ///
+        /// It answers [`Maintenance::Busy`] promptly while the physical owner
+        /// it needs to quiesce has active work, whatever account that work is
+        /// for: accepted copies or encoded work still to settle, or a
+        /// continuation's exclusive claim. Other owners proceed independently,
+        /// and holding a plan or a value alone does not make the owner busy,
+        /// since compaction keeps them. Quiescence is checked and acquired
+        /// atomically with admission. Otherwise it obtains one grant from the
         /// account's ledger for the compaction due, and compacts. A refusal
         /// for headroom under the limit, a bound the device cannot give and
         /// allocation exhaustion fail with [`c::Stop::Shortage`]. A busy
-        /// answer or a refusal for headroom changes no backing. Neither
-        /// preparing nor dropping anything compacts.
+        /// answer or a refusal for headroom changes no backing.
         fn maintain(&self, account: &Self::Account) -> Result<Maintenance, Fault>;
 
         /// Admit `demand` on `entry`, choose its schedule or follow `forced`,
         /// and prepare it, without allocating run storage. Admission looks
         /// only at the roots' identities, the program's declared facts and
         /// the entry's metadata. The engine asks `graph` for each artifact
-        /// once and caches it by the provider's scope and emission options,
-        /// the target and the roots; a procedure owns the code prepared for
-        /// it. Its work runs on at most `worker_cap` workers. A forced pin
-        /// that does not apply refuses the demand, and no work is issued.
+        /// once while it stays cached, by the provider's scope and emission
+        /// options, the target and the roots, as [`Provider`] states; a
+        /// procedure owns the code prepared for it. Its work runs on at most
+        /// `worker_cap` workers. A forced pin that does not apply refuses the
+        /// demand, and no work is issued.
         ///
         /// Before preparing code anew on its device, the engine releases what
         /// is due, first any preparation that only its cache holds, and

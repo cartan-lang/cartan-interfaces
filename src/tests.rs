@@ -3071,9 +3071,10 @@ mod backend {
     }
 
     /// A device implementing every member as the trait states it, with
-    /// answers no default gives. Each launch it accepts issues at once; a
-    /// wait reports a failed batch of the odd tickets through the waited
-    /// one, built inside the call, and finish a fault of the whole device.
+    /// answers no default gives. Each launch it accepts issues at once. The
+    /// launches from the second on fail as one batch of the even tickets,
+    /// which a wait reaching them reports, built inside the call; a wait
+    /// short of them succeeds. Finish reports a fault of the whole device.
     struct Probe {
         accepted: u64,
         peak: u64,
@@ -3163,10 +3164,13 @@ mod backend {
             kept: Option<&mut [u64]>,
             events: &mut dyn FnMut(DeviceEvent<'_>),
         ) -> Result<(), SettlementFailure> {
-            if let Some(kept) = kept {
-                kept.fill(ticket.0);
+            if ticket < Submitted(2) {
+                if let Some(kept) = kept {
+                    kept.fill(ticket.0);
+                }
+                return Ok(());
             }
-            let batch: Vec<_> = (1..=ticket.0).step_by(2).map(Submitted).collect();
+            let batch: Vec<_> = (2..=ticket.0).step_by(2).map(Submitted).collect();
             events(DeviceEvent::Fault {
                 scope: FaultScope::Batch(&batch),
                 fault: fault(Operation::Stages(Vec::new())),
@@ -3269,8 +3273,9 @@ mod backend {
     }
 
     /// The sink takes, through a box, a batch that the device builds inside
-    /// the call and lends only for it; the caller keeps its own copy. The
-    /// waited launch's frame is copied into the caller's slice.
+    /// the call and lends only for it; the caller keeps its own copy. A
+    /// successful wait copies the waited launch's frame into the caller's
+    /// slice.
     #[test]
     fn the_sink_takes_a_batch_lent_for_the_call() {
         #[derive(Debug, PartialEq)]
@@ -3294,25 +3299,28 @@ mod backend {
             })
         };
         let mut device: Box<dyn Backend> = Box::new(Probe::new());
-        for ticket in 1..=3 {
+        for ticket in 1..=4 {
             let submitted = device.submit(Prepared(0), 0, &[7; 2], None, true, &mut sink);
             assert_eq!(submitted, Ok(Submitted(ticket)));
         }
         let mut kept = [0; 2];
-        let waited = device.wait(Submitted(3), Some(&mut kept), &mut sink);
+        let waited = device.wait(Submitted(1), Some(&mut kept), &mut sink);
+        assert_eq!(waited, Ok(()));
+        assert_eq!(kept, [1; 2]);
+        let waited = device.wait(Submitted(4), None, &mut sink);
         assert_eq!(waited, Err(SettlementFailure::Failed));
         assert_eq!(
             device.finish(&mut sink),
             Err(SettlementFailure::Quarantined)
         );
-        assert_eq!(kept, [3; 2]);
         assert_eq!(
             seen,
             [
                 Seen::Issued(Submitted(1)),
                 Seen::Issued(Submitted(2)),
                 Seen::Issued(Submitted(3)),
-                Seen::Batch(vec![Submitted(1), Submitted(3)]),
+                Seen::Issued(Submitted(4)),
+                Seen::Batch(vec![Submitted(2), Submitted(4)]),
                 Seen::Owner,
             ]
         );
