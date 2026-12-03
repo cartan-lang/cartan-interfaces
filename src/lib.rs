@@ -1365,6 +1365,15 @@ pub enum Code {
     /// The module has no start function. It may define functions it does
     /// not export. All unit slots use `Memory::Linear`.
     ///
+    /// State that survives a call lives only in the imported memory. The
+    /// module defines no memory and has no `memory.grow` instruction, in any
+    /// function and whatever its operand. It keeps no other state in its
+    /// instance that the runtime can neither preserve nor price, such as a
+    /// mutable global or a table of its own, and drops no data or element
+    /// segment that it keeps. Preparation refuses a module that is not
+    /// valid WebAssembly as malformed, and only then a valid one that breaks
+    /// this convention, before compiling or instantiating it.
+    ///
     /// Each stage is exported under its entry-point name as a function taking
     /// one 32-bit integer and returning nothing. The argument is the byte
     /// offset of its [`Frame`] in linear memory. Frame words are 64-bit
@@ -2292,7 +2301,8 @@ pub mod backend {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Prepared(pub u32);
 
-    /// A submitted launch, numbered in submission order from 1.
+    /// The ticket of a launch the backend accepted. Tickets are numbered in
+    /// submission order from 1, and a refused submission takes none.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Submitted(pub u64);
 
@@ -2307,6 +2317,90 @@ pub mod backend {
         pub(crate) fast: Vec<Option<(usize, FastEntry)>>,
     }
 
+    /// An operation of [`Backend`] that may allocate run storage, with the
+    /// arguments the runtime will call it with, as
+    /// [`Backend::peak_additional_run_bytes`] bounds it before the call.
+    #[derive(Clone, Copy)]
+    pub enum RunOperation<'a> {
+        Grow {
+            memory: Memory,
+            bytes: u64,
+        },
+        Compact {
+            memory: Memory,
+        },
+        /// The bound covers the frame the backend keeps and the settlement of
+        /// the launch, including what a later [`Backend::wait`] or
+        /// [`Backend::finish`] allocates or retires, so that neither needs
+        /// storage granted for it, even below a lowered limit.
+        Submit {
+            prepared: Prepared,
+            entry: usize,
+            frame: &'a [u64],
+            extent: Option<&'a ShapeValue>,
+            keep: bool,
+        },
+        Read {
+            memory: Memory,
+            offset: u64,
+            bytes: u64,
+        },
+        Write {
+            memory: Memory,
+            offset: u64,
+            bytes: u64,
+        },
+    }
+
+    /// The launches a device fault covers.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FaultScope<'a> {
+        /// The one launch that failed.
+        Ticket(Submitted),
+        /// A batch that failed as one, by its exact membership, borrowed for
+        /// the call of the sink. A launch between two members that is not
+        /// itself a member is outside it. The failure belongs to the batch,
+        /// and names no culprit within it.
+        Batch(&'a [Submitted]),
+        /// The whole backend, for a fault with no narrower evidence, such as
+        /// the loss of the device's context.
+        Owner,
+    }
+
+    /// What a backend reports to the sink of [`Backend::submit`],
+    /// [`Backend::wait`] or [`Backend::finish`], as it learns it.
+    ///
+    /// An accepted launch with neither [`DeviceEvent::Issued`] nor
+    /// [`DeviceEvent::Unconfirmed`] by the time it is settled issued nothing.
+    /// A launch over an empty extent issues nothing, and one of a stage with
+    /// no extent issues once.
+    #[derive(Debug)]
+    pub enum DeviceEvent<'a> {
+        /// The launch was issued: the backend entered a synchronous call of
+        /// its code, or completed handing it to the device's queue. Reported
+        /// at that point, once for each launch, in the order of issue.
+        Issued(Submitted),
+        /// The driver cannot tell whether the device accepted the launch.
+        /// Reserved for that genuine ambiguity, it confirms no issue.
+        Unconfirmed(Submitted),
+        /// A failure of the launches in `scope`, reported once.
+        Fault { scope: FaultScope<'a>, fault: Fault },
+    }
+
+    /// Why [`Backend::wait`] or [`Backend::finish`] failed. Neither failure
+    /// retracts an issue already reported, and work a failure covers
+    /// publishes nothing.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SettlementFailure {
+        /// A failure covers launches the call settled, and every launch it
+        /// had to drain was drained.
+        Failed,
+        /// Draining could not be established. What is affected is isolated
+        /// from all reuse, and stays charged to the account that held it
+        /// until it is safely destroyed or released.
+        Quarantined,
+    }
+
     /// Runs code for one target in memories that the runtime sub-allocates.
     ///
     /// The backend runs launches in submission order, so each sees the storage
@@ -2316,8 +2410,23 @@ pub mod backend {
     /// The backend owns submitted frames and extents and keeps their memory and
     /// prepared code usable until retirement. Backend-owned scratch such as frame
     /// buffers and transfers must also be ordered or private to the launch.
-    /// The runtime reads, writes, grows and replaces backend memory only with
-    /// nothing in flight.
+    /// The runtime reads, writes, grows, compacts and replaces backend memory,
+    /// and prepares and releases code, only with nothing in flight, and none
+    /// of these dispatches queued work.
+    ///
+    /// Besides its memories' arenas, the backend may hold run storage of its
+    /// own, such as frame arenas, staging and kept frames. It charges each
+    /// byte of run storage it holds to one owner: a memory that
+    /// [`Backend::memories`] returns, or [`Memory::Host`] for host storage.
+    /// It answers its resource queries for every owner from one consistent
+    /// state. Overhead of an allocator, a driver or the runtime that cannot
+    /// be attributed to a run is outside them.
+    ///
+    /// Submitting, waiting and finishing may each hand work to the device,
+    /// and each takes `events`, a synchronous sink that the backend calls
+    /// once for each [`DeviceEvent`] and never reenters. Each reports there
+    /// every issue it makes, and settlement every fault. The launches
+    /// accepted since the last [`Backend::finish`] form the current group.
     pub trait Backend {
         fn target(&self) -> Target;
 
@@ -2331,7 +2440,8 @@ pub mod backend {
 
         /// The numerical memories this backend provides. The first is where a
         /// Param or State is copied when switching numerical backends. Runtime
-        /// provides Host memory itself.
+        /// provides Host memory itself; [`Memory::Host`] is still an owner for
+        /// the resource queries, of the host storage the backend holds.
         fn memories(&self) -> Vec<Memory>;
 
         /// Bytes at the start of a memory that the runtime never hands out.
@@ -2346,6 +2456,30 @@ pub mod backend {
         /// A memory's size in bytes.
         fn memory_bytes(&self, memory: Memory) -> u64;
 
+        /// The generation of a memory's current usable arena, or `None` while
+        /// it has none. It is asked only of the memories
+        /// [`Backend::memories`] returns, and not of Host memory that the
+        /// runtime provides or host staging that the backend does not list.
+        ///
+        /// A generation attests that the arena stays available and continuous
+        /// through device operations. Growth or compaction that keeps every
+        /// existing span keeps it, and a fault scoped to scratch or a transfer
+        /// can leave it usable. The backend revokes it for good once its
+        /// spans can no longer be offered safely, or on evidence that their
+        /// contents were lost or made unusable, whatever cause a fault
+        /// reports; a [`Cause::Code`] trap on private outputs does not by
+        /// itself revoke it. An arena usable after a revocation has a
+        /// generation new within the backend's life, and a backend that runs
+        /// out of generations is retired. A backend with one arena that it
+        /// cannot recover needs only two states. Code must keep to its
+        /// declared reads and writes; no generation certifies that it did.
+        ///
+        /// The runtime takes a value from an arena only while the memory's
+        /// generation is the one it recorded with the value: on binding,
+        /// observing and resuming, and in reconciling after a device fault or
+        /// another operation that can revoke one.
+        fn arena_generation(&self, memory: Memory) -> Option<u64>;
+
         /// Grow a memory, or replace it with a larger one, so that it holds at
         /// least `bytes`, keeping its contents. Nothing is in flight. Returns
         /// Ok(false) for allocation exhaustion, preserving the existing memory.
@@ -2354,17 +2488,30 @@ pub mod backend {
         fn grow(&mut self, memory: Memory, bytes: u64) -> Result<bool, Fault>;
 
         /// Prepare the code of a checked unit, refusing code that breaks the
-        /// target's convention before any stage runs.
+        /// target's convention before any stage runs. Nothing is in flight,
+        /// and preparing allocates no run storage. It adds at most one unit to
+        /// [`Backend::code_held`], and code that a failed preparation leaves
+        /// behind is either removed or counted there.
         fn prepare(&mut self, unit: &Checked, code: Code) -> Result<Prepared, CodeRefusal>;
 
         /// Release a unit's prepared code: the runtime never submits it again.
-        /// Nothing is in flight. A backend that cannot free the code at once
-        /// frees it later, while what it holds stays bounded.
+        /// Nothing is in flight. The backend frees what it can in place and
+        /// defers the rest to [`Backend::compact`], without allocating run
+        /// storage or waiting.
         fn release(&mut self, prepared: Prepared);
 
         /// How many units' code the backend holds, counting released code it
         /// has not yet freed.
         fn code_held(&self) -> usize;
+
+        /// Reclaim the code in a memory that [`Backend::release`] deferred.
+        /// Nothing is in flight. Returns Ok(true) on success, including when
+        /// nothing was due, and Ok(false) for allocation exhaustion; either way
+        /// the memory keeps its reserved prefix, capacity and contents, and
+        /// each unit still prepared keeps its number and the state its code
+        /// keeps under the target's convention. A failed operation returns a
+        /// fault.
+        fn compact(&mut self, memory: Memory) -> Result<bool, Fault>;
 
         /// Submit one stage of prepared code at `entry`, numbered as
         /// [`Entries`] numbers the unit's entries, with its frame words, over
@@ -2372,7 +2519,16 @@ pub mod backend {
         /// frame that passes its tests, the stage's fast entry, as
         /// [`Entries::launched`] chooses; the backend runs the entry it is
         /// given and takes the stage from [`Entries::stage`]. With `keep`,
-        /// [`Backend::wait`] returns the frame as the stage leaves it.
+        /// [`Backend::wait`] can copy out the frame as the stage leaves it.
+        ///
+        /// `Ok` accepts the launch, and the backend must settle its ticket.
+        /// `Err` refuses it before dispatch, and is the only report of the
+        /// refusal: the call leaves no transfer, dispatch or other private
+        /// work outstanding, though storage the backend pools may remain. A
+        /// launch that was issued, that may have been dispatched or that may
+        /// have a transfer queued is accepted, and its ticket keeps the
+        /// storage it needs until it is drained or quarantined. A submission,
+        /// even one refused, may hand launches accepted earlier to the device.
         fn submit(
             &mut self,
             prepared: Prepared,
@@ -2380,17 +2536,39 @@ pub mod backend {
             frame: &[u64],
             extent: Option<&ShapeValue>,
             keep: bool,
-        ) -> Submitted;
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<Submitted, Fault>;
 
-        /// Wait until this launch and every earlier one has completed, and
-        /// return the frame it kept, or nothing if it kept none. An error also
-        /// retires every launch through this ticket. A kept frame stays until
-        /// [`Backend::finish`], so a launch may be waited for again.
-        fn wait(&mut self, launch: Submitted) -> Result<Vec<u64>, Fault>;
+        /// Settle every launch accepted through `ticket`, draining each even
+        /// after a fault. With `kept`, copy the frame `ticket` kept into it;
+        /// with `None`, copy nothing. A kept frame stays until
+        /// [`Backend::finish`], so a launch may be waited for again. A
+        /// destination for a launch submitted without `keep`, or one whose
+        /// length differs from the frame's, is the caller's misuse.
+        ///
+        /// The wait fails if a failure covers any launch of the current group
+        /// through `ticket`, as a batch that intersects them does, and then
+        /// leaves no usable frame in `kept`. Settlement reports a fault once,
+        /// from the first call whose launches intersect its scope and that has
+        /// the evidence, or from the next call for a fault of the whole
+        /// backend. A fault found sooner, while reaping other work, waits for
+        /// that call, and a launch already reported failed still fails a later
+        /// wait.
+        fn wait(
+            &mut self,
+            ticket: Submitted,
+            kept: Option<&mut [u64]>,
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<(), SettlementFailure>;
 
-        /// Wait until every submitted launch has completed, and drop every kept
-        /// frame. On error every submitted use is still retired before return.
-        fn finish(&mut self) -> Result<(), Fault>;
+        /// Settle every launch of the current group, draining each even after
+        /// a fault, and report every fault still pending; then close the group
+        /// and drop every kept frame. It fails if a failure covers any launch
+        /// of the group.
+        fn finish(
+            &mut self,
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<(), SettlementFailure>;
 
         /// How many times the runtime has had to wait for a launch in flight.
         fn waits(&self) -> u64;
@@ -2402,6 +2580,38 @@ pub mod backend {
         /// Copy bytes into a memory. Nothing is in flight. Success establishes
         /// completion; a failed write must not be accepted as a new value.
         fn write(&mut self, memory: Memory, offset: u64, bytes: &[u8]) -> Result<(), Fault>;
+
+        /// The run storage the backend has committed and charges to `memory`,
+        /// in bytes, outside the usable [`Backend::memory_bytes`] of the
+        /// memory's arena, or `None` where it cannot tell: frame arenas or
+        /// rings, staging, kept frames, allocation rounding and padding it can
+        /// see, and buffers it still owns after a failure. An arena includes
+        /// its reserved prefix and every view into it. The query only looks:
+        /// it changes no charge and nothing queued.
+        fn retained_run_bytes(&self, memory: Memory) -> Option<u64>;
+
+        /// A bound on the run storage charged to `memory` that `operation`
+        /// may add, live at once, to the memory's current occupancy, or `None`
+        /// where the backend has none. It covers a replacement overlapping
+        /// what it replaces, resources the backend retains, allocations
+        /// pending from work accepted earlier, and settling the operation on
+        /// success or fault; `Some(0)` proves no increase. One operation may
+        /// add to several owners at once, and is admitted on the sum of their
+        /// bounds. The query only looks, and an error carries its diagnostic
+        /// before anything on the device has changed.
+        fn peak_additional_run_bytes(
+            &self,
+            operation: RunOperation<'_>,
+            memory: Memory,
+        ) -> Result<Option<u64>, Fault>;
+
+        /// The most run storage, arenas included, that the backend held at
+        /// once since the last call, as it observed the total change through
+        /// allocations, releases and failed operations, or `None` where it did
+        /// not observe it; the mark then restarts from the current total. A
+        /// reservation is never an observation. The runtime calls this after
+        /// operations that fail as well as after those that succeed.
+        fn take_run_high_water(&mut self) -> Option<u64>;
     }
 
     /// Why a backend refused a unit's code.
@@ -2417,10 +2627,19 @@ pub mod backend {
         Import { module: String, name: String },
         /// The module does not import its memory.
         NoMemory,
+        /// The module defines a memory of its own.
+        DefinedMemory,
+        /// The module has a `memory.grow` instruction, in any function and
+        /// whatever its operand.
+        MemoryGrowth,
         /// The module has a start function.
         StartFunction,
         /// The module initializes memory while it is being instantiated.
         ActiveData,
+        /// The module keeps state in its own instance, which `feature` names,
+        /// that survives a call and that the target can neither preserve nor
+        /// price.
+        UnmanagedInstanceState { feature: String },
         /// A stage's entry point is not exported.
         MissingEntry { entry: String },
         /// A stage's entry point does not have the target's signature.
@@ -2444,6 +2663,7 @@ pub mod backend {
         Read(Memory),
         Write(Memory),
         Grow(Memory),
+        Compact(Memory),
     }
 
     /// A backend operation that failed: code violated its description, or the

@@ -18,7 +18,8 @@ specific to this repository.
   dependencies.
 - `src/lib.rs` holds every type and trait with its documentation, in reading
   order, and no `impl`. Every `impl`, including the checks, is in
-  `src/checks.rs`. Tests are in `src/tests.rs` and cover only that logic.
+  `src/checks.rs`. Tests are in `src/tests.rs` and cover only that logic
+  and the device trait's signatures and forwarding.
 - State only what crosses a boundary: between a compiler and a runtime,
   between an application and a runtime, between a runtime and a device, and
   between a session and its execution engine. Define each term once, as a

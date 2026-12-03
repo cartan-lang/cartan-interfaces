@@ -3029,6 +3029,8 @@ fn native_launch_dimensions_preserve_the_inner_axes_and_count_every_site() {
 
 mod backend {
     use crate::backend::*;
+    use crate::{Checked, Code, Memory, ShapeValue, Target};
+    use std::time::Duration;
 
     /// Fast entries follow every stage's own; a stage launches its fast
     /// entry for exactly the frames that pass its tests, frame by frame.
@@ -3066,5 +3068,253 @@ mod backend {
         }
         // A word the frame lacks fails the test.
         assert_eq!(entries.launched(0, &[]), 0);
+    }
+
+    /// A device implementing every member as the trait states it, with
+    /// answers no default gives. Each launch it accepts issues at once; a
+    /// wait reports a failed batch of the odd tickets through the waited
+    /// one, built inside the call, and finish a fault of the whole device.
+    struct Probe {
+        accepted: u64,
+        peak: u64,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                accepted: 0,
+                peak: 208,
+            }
+        }
+    }
+
+    fn fault(operation: Operation) -> Fault {
+        Fault {
+            operation,
+            detail: String::new(),
+            cause: Cause::Device,
+        }
+    }
+
+    impl Backend for Probe {
+        fn target(&self) -> Target {
+            Target::Wasm
+        }
+
+        fn now(&self) -> Duration {
+            Duration::ZERO
+        }
+
+        fn memories(&self) -> Vec<Memory> {
+            vec![Memory::Linear]
+        }
+
+        fn reserved(&self, _: Memory) -> u64 {
+            0
+        }
+
+        fn alignment(&self, _: Memory) -> u64 {
+            256
+        }
+
+        fn memory_bytes(&self, _: Memory) -> u64 {
+            64
+        }
+
+        fn arena_generation(&self, memory: Memory) -> Option<u64> {
+            (memory == Memory::Linear).then_some(3)
+        }
+
+        fn grow(&mut self, _: Memory, _: u64) -> Result<bool, Fault> {
+            Ok(false)
+        }
+
+        fn prepare(&mut self, _: &Checked, _: Code) -> Result<Prepared, CodeRefusal> {
+            Err(CodeRefusal::MemoryGrowth)
+        }
+
+        fn release(&mut self, _: Prepared) {}
+
+        fn code_held(&self) -> usize {
+            0
+        }
+
+        fn compact(&mut self, _: Memory) -> Result<bool, Fault> {
+            Ok(true)
+        }
+
+        fn submit(
+            &mut self,
+            _: Prepared,
+            _: usize,
+            _: &[u64],
+            _: Option<&ShapeValue>,
+            _: bool,
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<Submitted, Fault> {
+            self.accepted += 1;
+            events(DeviceEvent::Issued(Submitted(self.accepted)));
+            Ok(Submitted(self.accepted))
+        }
+
+        fn wait(
+            &mut self,
+            ticket: Submitted,
+            kept: Option<&mut [u64]>,
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<(), SettlementFailure> {
+            if let Some(kept) = kept {
+                kept.fill(ticket.0);
+            }
+            let batch: Vec<_> = (1..=ticket.0).step_by(2).map(Submitted).collect();
+            events(DeviceEvent::Fault {
+                scope: FaultScope::Batch(&batch),
+                fault: fault(Operation::Stages(Vec::new())),
+            });
+            Err(SettlementFailure::Failed)
+        }
+
+        fn finish(
+            &mut self,
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<(), SettlementFailure> {
+            events(DeviceEvent::Fault {
+                scope: FaultScope::Owner,
+                fault: fault(Operation::Stages(Vec::new())),
+            });
+            Err(SettlementFailure::Quarantined)
+        }
+
+        fn waits(&self) -> u64 {
+            0
+        }
+
+        fn read(&self, _: Memory, _: u64, _: &mut [u8]) -> Result<(), Fault> {
+            Ok(())
+        }
+
+        fn write(&mut self, _: Memory, _: u64, _: &[u8]) -> Result<(), Fault> {
+            Ok(())
+        }
+
+        fn retained_run_bytes(&self, memory: Memory) -> Option<u64> {
+            match memory {
+                Memory::Linear => Some(16),
+                Memory::Host => Some(8),
+                Memory::Device(_) => None,
+            }
+        }
+
+        fn peak_additional_run_bytes(
+            &self,
+            operation: RunOperation<'_>,
+            memory: Memory,
+        ) -> Result<Option<u64>, Fault> {
+            match (operation, memory) {
+                (RunOperation::Grow { bytes, .. }, Memory::Linear) => Ok(Some(bytes)),
+                (RunOperation::Submit { frame, keep, .. }, Memory::Host) => {
+                    Ok(Some(8 * frame.len() as u64 * u64::from(keep)))
+                }
+                (RunOperation::Compact { .. }, _) => Err(fault(Operation::Compact(memory))),
+                _ => Ok(Some(0)),
+            }
+        }
+
+        fn take_run_high_water(&mut self) -> Option<u64> {
+            Some(std::mem::replace(&mut self.peak, 80))
+        }
+    }
+
+    /// A boxed device gives each query the device's own answer, including an
+    /// alignment the trait has a default for and a mark that restarts when
+    /// taken.
+    #[test]
+    fn a_boxed_device_answers_each_query_as_the_device_does() {
+        fn answers(device: &mut impl Backend) {
+            let frame = [0; 4];
+            let submit = |keep| RunOperation::Submit {
+                prepared: Prepared(1),
+                entry: 0,
+                frame: &frame,
+                extent: None,
+                keep,
+            };
+            let grow = RunOperation::Grow {
+                memory: Memory::Linear,
+                bytes: 128,
+            };
+            let compact = RunOperation::Compact {
+                memory: Memory::Linear,
+            };
+            assert_eq!(device.alignment(Memory::Linear), 256);
+            assert_eq!(device.arena_generation(Memory::Linear), Some(3));
+            assert_eq!(device.arena_generation(Memory::Host), None);
+            assert_eq!(device.retained_run_bytes(Memory::Linear), Some(16));
+            assert_eq!(device.retained_run_bytes(Memory::Host), Some(8));
+            let peak = |operation, memory| device.peak_additional_run_bytes(operation, memory);
+            assert_eq!(peak(submit(true), Memory::Host), Ok(Some(32)));
+            assert_eq!(peak(submit(false), Memory::Host), Ok(Some(0)));
+            assert_eq!(peak(grow, Memory::Linear), Ok(Some(128)));
+            assert_eq!(peak(grow, Memory::Host), Ok(Some(0)));
+            assert_eq!(
+                peak(compact, Memory::Linear),
+                Err(fault(Operation::Compact(Memory::Linear)))
+            );
+            assert_eq!(device.take_run_high_water(), Some(208));
+            assert_eq!(device.take_run_high_water(), Some(80));
+            assert_eq!(device.compact(Memory::Linear), Ok(true));
+        }
+        answers(&mut Probe::new());
+        answers(&mut (Box::new(Probe::new()) as Box<dyn Backend>));
+    }
+
+    /// The sink takes, through a box, a batch that the device builds inside
+    /// the call and lends only for it; the caller keeps its own copy. The
+    /// waited launch's frame is copied into the caller's slice.
+    #[test]
+    fn the_sink_takes_a_batch_lent_for_the_call() {
+        #[derive(Debug, PartialEq)]
+        enum Seen {
+            Issued(Submitted),
+            Unconfirmed(Submitted),
+            Ticket(Submitted),
+            Batch(Vec<Submitted>),
+            Owner,
+        }
+        let mut seen = Vec::new();
+        let mut sink = |event: DeviceEvent<'_>| {
+            seen.push(match event {
+                DeviceEvent::Issued(ticket) => Seen::Issued(ticket),
+                DeviceEvent::Unconfirmed(ticket) => Seen::Unconfirmed(ticket),
+                DeviceEvent::Fault { scope, .. } => match scope {
+                    FaultScope::Ticket(ticket) => Seen::Ticket(ticket),
+                    FaultScope::Batch(batch) => Seen::Batch(batch.to_vec()),
+                    FaultScope::Owner => Seen::Owner,
+                },
+            })
+        };
+        let mut device: Box<dyn Backend> = Box::new(Probe::new());
+        for ticket in 1..=3 {
+            let submitted = device.submit(Prepared(0), 0, &[7; 2], None, true, &mut sink);
+            assert_eq!(submitted, Ok(Submitted(ticket)));
+        }
+        let mut kept = [0; 2];
+        let waited = device.wait(Submitted(3), Some(&mut kept), &mut sink);
+        assert_eq!(waited, Err(SettlementFailure::Failed));
+        assert_eq!(
+            device.finish(&mut sink),
+            Err(SettlementFailure::Quarantined)
+        );
+        assert_eq!(kept, [3; 2]);
+        assert_eq!(
+            seen,
+            [
+                Seen::Issued(Submitted(1)),
+                Seen::Issued(Submitted(2)),
+                Seen::Issued(Submitted(3)),
+                Seen::Batch(vec![Submitted(1), Submitted(3)]),
+                Seen::Owner,
+            ]
+        );
     }
 }

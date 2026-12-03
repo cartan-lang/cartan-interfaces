@@ -1,7 +1,10 @@
 //! Implementations of the contract types: accessors and structural
 //! validation.
 
-use super::backend::{Backend, Cause, CodeRefusal, Entries, Fault, Prepared, Submitted};
+use super::backend::{
+    Backend, Cause, CodeRefusal, DeviceEvent, Entries, Fault, Prepared, RunOperation,
+    SettlementFailure, Submitted,
+};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -2539,6 +2542,10 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).memory_bytes(memory)
     }
 
+    fn arena_generation(&self, memory: Memory) -> Option<u64> {
+        (**self).arena_generation(memory)
+    }
+
     fn grow(&mut self, memory: Memory, bytes: u64) -> Result<bool, Fault> {
         (**self).grow(memory, bytes)
     }
@@ -2555,6 +2562,10 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).code_held()
     }
 
+    fn compact(&mut self, memory: Memory) -> Result<bool, Fault> {
+        (**self).compact(memory)
+    }
+
     fn submit(
         &mut self,
         prepared: Prepared,
@@ -2562,16 +2573,22 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         frame: &[u64],
         extent: Option<&ShapeValue>,
         keep: bool,
-    ) -> Submitted {
-        (**self).submit(prepared, entry, frame, extent, keep)
+        events: &mut dyn FnMut(DeviceEvent<'_>),
+    ) -> Result<Submitted, Fault> {
+        (**self).submit(prepared, entry, frame, extent, keep, events)
     }
 
-    fn wait(&mut self, launch: Submitted) -> Result<Vec<u64>, Fault> {
-        (**self).wait(launch)
+    fn wait(
+        &mut self,
+        ticket: Submitted,
+        kept: Option<&mut [u64]>,
+        events: &mut dyn FnMut(DeviceEvent<'_>),
+    ) -> Result<(), SettlementFailure> {
+        (**self).wait(ticket, kept, events)
     }
 
-    fn finish(&mut self) -> Result<(), Fault> {
-        (**self).finish()
+    fn finish(&mut self, events: &mut dyn FnMut(DeviceEvent<'_>)) -> Result<(), SettlementFailure> {
+        (**self).finish(events)
     }
 
     fn waits(&self) -> u64 {
@@ -2584,6 +2601,22 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
 
     fn write(&mut self, memory: Memory, offset: u64, bytes: &[u8]) -> Result<(), Fault> {
         (**self).write(memory, offset, bytes)
+    }
+
+    fn retained_run_bytes(&self, memory: Memory) -> Option<u64> {
+        (**self).retained_run_bytes(memory)
+    }
+
+    fn peak_additional_run_bytes(
+        &self,
+        operation: RunOperation<'_>,
+        memory: Memory,
+    ) -> Result<Option<u64>, Fault> {
+        (**self).peak_additional_run_bytes(operation, memory)
+    }
+
+    fn take_run_high_water(&mut self) -> Option<u64> {
+        (**self).take_run_high_water()
     }
 }
 
