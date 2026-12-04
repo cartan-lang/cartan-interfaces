@@ -7,7 +7,7 @@
 //! `tests.rs`.
 //!
 //! The contracts define kinds, layouts, programs, units and supply, with
-//! the versions and stops of a run: the boundary between a compiler and a
+//! the steps and stops of a run: the boundary between a compiler and a
 //! runtime. What lies inside either is not stated here, so any compiler can
 //! implement [`Supplier`] for the same runtime. What an application asks of
 //! a runtime is not stated either, while both live in one repository.
@@ -534,7 +534,7 @@ pub enum RepresentationForm {
 pub struct StateId(pub u32);
 
 /// A Param takes its given or default value at initialization. A selected
-/// recovery command may replace it between attempts at the same State version.
+/// recovery command may replace it between attempts at the same State step.
 /// Each attempt observes an immutable binding for every Param.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParamId(pub u32);
@@ -552,7 +552,7 @@ pub struct DerivedId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct UpdateId(pub u32);
 
-/// A program dependency node with a value at each version.
+/// A program dependency node with a value at each step.
 ///
 /// States and Params are identified by name. Distinct declarations retain
 /// separate identities and histories even when their definitions are
@@ -562,8 +562,8 @@ pub struct UpdateId(pub u32);
 ///
 /// Node identity is consistent across unit ports, retained values and
 /// demands. Port order and type-table indices do not establish identity. A
-/// node identifies a computation or declaration, with a value at each version
-/// in each run.
+/// node identifies a computation or declaration, with a value at each step in
+/// each run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Node {
     /// State owned by the run and written by update blocks.
@@ -617,12 +617,12 @@ pub enum Demand {
 
 /// An update block and the States it writes.
 ///
-/// An update is an atomic transition. All next values are computed from one
-/// version of the States, then take effect together as the run advances to
-/// the next version.
+/// An update is an atomic transition. All next values are computed from the
+/// States at one step, then take effect together as the run advances to the
+/// next step.
 ///
 /// Decide: which update a run performs next when a program has several. A
-/// runtime that takes them in declared order, one for each version, is
+/// runtime that takes them in declared order, one for each step, is
 /// consistent with what is stated.
 #[derive(Clone, Debug)]
 pub struct Update {
@@ -651,7 +651,7 @@ pub struct StepArm {
 
 #[derive(Clone, Debug)]
 pub enum StepAction {
-    /// Publish the update's entire fixed write set and advance one version.
+    /// Publish the update's entire fixed write set and advance one step.
     Commit,
     /// Keep the last committed State and execute these commands in order.
     Recover(Vec<RecoveryCommand>),
@@ -682,7 +682,7 @@ pub struct RecoveryCommand {
 pub enum RecoveryAction {
     /// Replace the effective Param with the literal encoded for its kind.
     Set { param: ParamId, value: Datum },
-    /// Finish execution at the last committed version.
+    /// Finish execution at the last committed step.
     Exit,
 }
 
@@ -2021,14 +2021,13 @@ pub enum ExpressionError<D> {
 /// identity links a derived result in one unit to the same node in another,
 /// independently of source naming.
 ///
-/// Values belong to definite versions. A compiled unit is
-/// version-independent; the runtime binds inputs for the required version and
-/// obtains results for that version. Derived inputs must therefore be
-/// computed for the version their consumer reads. Initial State values
-/// establish version zero before any update, allowing derived values to be
-/// computed at that version.
+/// Values belong to definite steps. A compiled unit is step-independent; the
+/// runtime binds inputs for the required step and obtains results for that
+/// step. Derived inputs must therefore be computed for the step their
+/// consumer reads. Initial State values establish step zero before any
+/// update, allowing derived values to be computed at that step.
 ///
-/// A computed value remains valid at later versions while all its
+/// A computed value remains valid at later steps while all its
 /// dependencies are unchanged, including dependencies through derived values
 /// down to States and Params. The runtime may retain and reuse it on that
 /// basis. For unchanged dependencies, recomputation cannot produce a
@@ -2036,7 +2035,7 @@ pub enum ExpressionError<D> {
 ///
 /// Demands may arrive while previously supplied units execute. Producing a
 /// new unit must preserve running code and existing values. The runtime must
-/// supply values for the latest version but may omit intermediate versions.
+/// supply values for the latest step but may omit intermediate steps.
 pub trait Supplier {
     type Diagnostic;
 
@@ -2243,7 +2242,7 @@ pub enum Report {
 }
 
 // ===========================================================================
-// Runs: versions and stops
+// Runs: steps and stops
 // ===========================================================================
 //
 // The runtime owns each run and its storage. Several atomic updates may
@@ -2251,7 +2250,7 @@ pub enum Report {
 // publication makes a State externally visible.
 //
 // Compiled computations supply transitions and cadence and stopping
-// decisions. Publication exposes a complete immutable State with its version
+// decisions. Publication exposes a complete immutable State with its step
 // and the Params used to compute it. Required observations may delay
 // advancement; optional rendering may not. The location of the update loop is
 // unspecified.
@@ -2272,10 +2271,10 @@ pub enum Report {
 // before one identity is chosen for both: storage that moves within a run
 // need not make a control stale.
 
-/// A State version within a run. Every completed update advances the version,
+/// A State step within a run. Every completed update advances the step,
 /// independently of publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version(pub u64);
+pub struct Step(pub u64);
 
 /// A runtime-detected reason for ending a run without a result or
 /// publication.
@@ -2840,19 +2839,19 @@ pub mod execution {
     }
 
     /// The identity of the inputs an attempt reads: the provider's scope as
-    /// `graph`, the run, the State version, and the generation of the
-    /// bindings, which a Param bound again at the same version advances.
+    /// `graph`, the run, the State step, and the generation of the
+    /// bindings, which a Param bound again at the same step advances.
     ///
-    /// A session publishes a candidate only while the run, the version and
+    /// A session publishes a candidate only while the run, the step and
     /// the generation it started from are current, so a completion of an
     /// attempt on a replaced run or an earlier binding never publishes. A run
-    /// that replaces another after an accepted edit starts at version zero
+    /// that replaces another after an accepted edit starts at step zero
     /// under the edited program's scope.
     #[derive(Clone, Copy, PartialEq, Eq)]
     pub struct SnapshotId {
         pub graph: [u8; 32],
         pub run: u64,
-        pub version: c::Version,
+        pub step: c::Step,
         pub binding_generation: u64,
     }
 
@@ -2934,8 +2933,8 @@ pub mod execution {
         /// A part of one root's value, with `updates` as for
         /// [`Demand::Values`].
         ///
-        /// Gap: observing, at a version of a program that an accepted edit
-        /// replaced, a root that was not prepared before the edit.
+        /// Gap: observing, in a program that an accepted edit replaced, a
+        /// root that was not prepared before the edit.
         Observe {
             root: c::Demand,
             what: Projection,
@@ -3028,8 +3027,8 @@ pub mod execution {
         Count,
         /// At the first boundary after its time budget passed.
         Deadline,
-        /// Where the stop predicate held, at this version.
-        Predicate(c::Version),
+        /// Where the stop predicate held, at this step.
+        Predicate(c::Step),
         /// Where an update's decision selected a recovery arm: the snapshot
         /// the decision read, the update, and the arm.
         Recovery {
@@ -3049,7 +3048,7 @@ pub mod execution {
         /// between them checked. `final_writes` is empty when `eligible` is
         /// zero, and is otherwise exactly the update's write set. A session
         /// that publishes it installs every write at once and advances the
-        /// version once for each eligible update.
+        /// step once for each eligible update.
         Advance {
             eligible: u64,
             final_writes: Vec<(c::StateId, V)>,
@@ -3061,7 +3060,7 @@ pub mod execution {
         /// A requested next value is inactive: on the entry snapshot, the
         /// decision of `update` selected recovery arm `arm`. `state` is the
         /// first request it affects, in request order. It carries no values,
-        /// writes, version advance or recovery commands; the session takes
+        /// writes, step advance or recovery commands; the session takes
         /// the recovery's text and place from the update's declaration, and
         /// the receipt records the decision's work. Only an advance ends at
         /// [`Boundary::Recovery`].
@@ -3486,7 +3485,7 @@ pub struct CapturedValue<'a> {
     /// `None` performs no lookup or computation and permits no inferred
     /// storage width. Reading this metadata retains no runtime-backed value.
     pub layout: Option<(&'a Layouts, LayoutRef)>,
-    pub version: Option<Version>,
+    pub step: Option<Step>,
     pub content: Option<&'a Content>,
 }
 
@@ -3786,7 +3785,7 @@ pub struct Replacement<'a> {
 /// One ongoing step operation within an application instance. Frontends copy
 /// and compare this identity, preserving all its bits. It remains valid across
 /// progress, is retired on finish, cancellation or supersession, and is never reused.
-/// It is distinct from a result identity, input revision and runtime version.
+/// It is distinct from a result identity, input revision and runtime step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StepId(pub u64);
 
