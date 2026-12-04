@@ -5,15 +5,14 @@ mod decisions {
     use std::sync::Arc;
 
     #[test]
-    fn a_step_decision_checks_its_scalar_fixed_writes_and_authored_recovery() {
+    fn a_step_decision_checks_its_scalar_and_the_writes_of_each_arm() {
         let mut program = Program::default();
         let fiber = program.kinds.fiber(Fiber::Int);
         let int = program.kinds.define(Kind::Fiber(fiber));
         let fiber = program.kinds.fiber(Fiber::Bool);
         let boolean = program.kinds.define(Kind::Fiber(fiber));
-        let state = StateId(1);
-        let param = ParamId(2);
-        for (node, label) in [(Node::State(state), "s"), (Node::Param(param), "p")] {
+        let (x, h) = (StateId(1), StateId(2));
+        for (node, label) in [(Node::State(x), "x"), (Node::State(h), "h")] {
             program.declared.push(Declared {
                 node,
                 label: label.into(),
@@ -23,18 +22,11 @@ mod decisions {
         }
         let text = Arc::new(SourceText {
             name: Some("model.cart".into()),
-            text: "ok retry :set p = 1".into(),
+            text: "ok stiff stop".into(),
         });
         let site = |bytes| WrittenRange {
             source: text.clone(),
             bytes,
-        };
-        let set = RecoveryCommand {
-            location: site(9..19),
-            command: RecoveryAction::Set {
-                param,
-                value: Datum::Int(1),
-            },
         };
         let decide = StepDecision {
             expression: Expression {
@@ -45,28 +37,37 @@ mod decisions {
                 StepArm {
                     variant: "ok".into(),
                     location: site(0..2),
-                    action: StepAction::Commit,
+                    action: StepAction::Commit { writes: vec![x, h] },
                 },
                 StepArm {
-                    variant: "retry".into(),
+                    variant: "stiff".into(),
                     location: site(3..8),
-                    action: StepAction::Recover(vec![set]),
+                    action: StepAction::Commit { writes: vec![h] },
+                },
+                StepArm {
+                    variant: "stop".into(),
+                    location: site(9..13),
+                    action: StepAction::Exit,
                 },
             ],
         };
         let update = |decision| Update {
             id: UpdateId(0),
-            writes: vec![state],
+            writes: vec![x, h],
             decision,
         };
         assert_eq!(update(None).check_decision(&program), Ok(()));
         let checked = |d| update(Some(d)).check_decision(&program);
         assert_eq!(checked(decide.clone()), Ok(()));
+        // Several arms write, and an arm that writes nothing still steps.
+        let mut quiet = decide.clone();
+        quiet.arms[2].action = StepAction::Commit { writes: vec![] };
+        assert_eq!(checked(quiet), Ok(()));
         let mut bad = decide.clone();
         bad.expression.kind = boolean;
         assert_eq!(checked(bad), Err(DecisionDefect::Kind));
         let mut bad = decide.clone();
-        bad.arms[1].action = StepAction::Commit;
+        bad.arms.truncate(1);
         assert_eq!(checked(bad), Err(DecisionDefect::Arms));
         let mut bad = decide.clone();
         bad.arms[1].variant = "ok".into();
@@ -74,30 +75,22 @@ mod decisions {
         let mut bad = decide.clone();
         bad.arms[0].location = site(3..99);
         assert_eq!(checked(bad), Err(DecisionDefect::Location { arm: 0 }));
-        for command in [
-            RecoveryAction::Set {
-                param,
-                value: Datum::Bool(true),
-            },
-            RecoveryAction::Set {
-                param: ParamId(9),
-                value: Datum::Int(1),
-            },
-        ] {
+        for writes in [vec![h, h], vec![StateId(0)]] {
             let mut bad = decide.clone();
-            bad.arms[1].action = StepAction::Recover(vec![RecoveryCommand {
-                location: site(9..19),
-                command,
-            }]);
-            assert_eq!(
-                checked(bad),
-                Err(DecisionDefect::Command { arm: 1, command: 0 })
-            );
+            bad.arms[1].action = StepAction::Commit { writes };
+            assert_eq!(checked(bad), Err(DecisionDefect::ArmWrites { arm: 1 }));
         }
-        for writes in [vec![], vec![state, state], vec![StateId(0)]] {
-            let mut bad = update(Some(decide.clone()));
-            bad.writes = writes;
-            assert_eq!(bad.check_decision(&program), Err(DecisionDefect::Writes));
+        // `x` is in the write set, and no arm writes it.
+        let mut bad = decide.clone();
+        bad.arms[0].action = StepAction::Commit { writes: vec![h] };
+        assert_eq!(checked(bad), Err(DecisionDefect::Writes));
+        // An update without a decision has its write set checked too.
+        for writes in [vec![], vec![x, x], vec![x, x, h], vec![x, h, StateId(0)]] {
+            for decision in [None, Some(decide.clone())] {
+                let mut bad = update(decision);
+                bad.writes = writes.clone();
+                assert_eq!(bad.check_decision(&program), Err(DecisionDefect::Writes));
+            }
         }
     }
 }

@@ -9,9 +9,20 @@ use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 impl Update {
-    /// Validate the parts of a decision known from the accepted program.
-    /// The supplied result's exact kind, layout and tag are checked by its reader.
+    /// Validate the update's write set, with or without a decision, and the
+    /// parts of its decision known from the accepted program. The supplied
+    /// result's exact kind, layout and tag are checked by its reader.
     pub fn check_decision(&self, program: &Program) -> Result<(), DecisionDefect> {
+        let declared = |node| program.declared.iter().find(|d| d.node == node);
+        let mut writes = BTreeSet::new();
+        if self.writes.is_empty()
+            || self
+                .writes
+                .iter()
+                .any(|s| !writes.insert(*s) || declared(Node::State(*s)).is_none())
+        {
+            return Err(DecisionDefect::Writes);
+        }
         let Some(decision) = &self.decision else {
             return Ok(());
         };
@@ -19,7 +30,6 @@ impl Update {
             Some(Kind::Fiber(fiber)) => program.kinds.get_fiber(*fiber),
             _ => None,
         };
-        let declared = |node| program.declared.iter().find(|d| d.node == node);
         if fiber(decision.expression.kind) != Some(&Fiber::Int) {
             return Err(DecisionDefect::Kind);
         }
@@ -30,30 +40,15 @@ impl Update {
             }
             _ => {}
         }
-        let mut writes = BTreeSet::new();
-        if self.writes.is_empty()
-            || self
-                .writes
-                .iter()
-                .any(|s| !writes.insert(*s) || declared(Node::State(*s)).is_none())
-        {
-            return Err(DecisionDefect::Writes);
-        }
         let arms = &decision.arms;
-        if arms.len() < 2
-            || arms.len().saturating_sub(1) > i32::MAX as usize
-            || arms
-                .iter()
-                .filter(|a| matches!(a.action, StepAction::Commit))
-                .count()
-                != 1
-        {
+        if arms.len() < 2 || arms.len().saturating_sub(1) > i32::MAX as usize {
             return Err(DecisionDefect::Arms);
         }
         let located = |r: &WrittenRange| {
             r.bytes.start < r.bytes.end && r.source.text.get(r.bytes.clone()).is_some()
         };
         let mut variants = HashSet::new();
+        let mut unwritten = writes.clone();
         for (arm, a) in arms.iter().enumerate() {
             if a.variant.is_empty() || !variants.insert(&a.variant) {
                 return Err(DecisionDefect::Variant { arm });
@@ -61,22 +56,21 @@ impl Update {
             if !located(&a.location) {
                 return Err(DecisionDefect::Location { arm });
             }
-            if let StepAction::Recover(commands) = &a.action {
-                for (command, c) in commands.iter().enumerate() {
-                    if !located(&c.location) {
-                        return Err(DecisionDefect::Command { arm, command });
-                    }
-                    if let RecoveryAction::Set { param, value } = c.command {
-                        let kind = declared(Node::Param(param)).and_then(|d| fiber(d.kind));
-                        if !matches!(
-                            (kind, value),
-                            (Some(Fiber::Int), Datum::Int(_)) | (Some(Fiber::Real), Datum::Real(_))
-                        ) {
-                            return Err(DecisionDefect::Command { arm, command });
-                        }
-                    }
+            if let StepAction::Commit { writes: written } = &a.action {
+                let mut once = BTreeSet::new();
+                if written
+                    .iter()
+                    .any(|s| !writes.contains(s) || !once.insert(*s))
+                {
+                    return Err(DecisionDefect::ArmWrites { arm });
+                }
+                for s in written {
+                    unwritten.remove(s);
                 }
             }
+        }
+        if !unwritten.is_empty() {
+            return Err(DecisionDefect::Writes);
         }
         Ok(())
     }

@@ -524,9 +524,9 @@ pub enum RepresentationForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StateId(pub u32);
 
-/// A Param takes its given or default value at initialization. A selected
-/// recovery command may replace it between attempts at the same State step.
-/// Each attempt observes an immutable binding for every Param.
+/// A Param takes its given or default value at initialization. A session
+/// may bind it again between attempts at the same State step. Each attempt
+/// observes an immutable binding for every Param.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParamId(pub u32);
 
@@ -599,18 +599,27 @@ pub enum Demand {
     /// A value given at launch is stored with the layout of this demand's
     /// result, so every unit reads a Param one way.
     Default(ParamId),
-    /// The next value assigned to one State by an update block, computed from
-    /// the current State. For a conditional update this value is defined
-    /// on the selected commit arm. A runtime can prepare the unit up front;
-    /// it must guard evaluation by the decision on that same snapshot.
-    Next { update: UpdateId, state: StateId },
+    /// The next value that one arm of an update block assigns to one State,
+    /// computed from the current State. `arm` is `None` for an update
+    /// without a decision, whose writes form one group that no selector
+    /// guards. Otherwise it is the index of an arm of the update's decision
+    /// in its accepted program, an arm that writes `state`; an arm that
+    /// exits, or a State the arm does not write, has no next value. A
+    /// runtime can prepare the unit up front; it must guard evaluation by
+    /// the decision on that same snapshot, and evaluates an arm's next value
+    /// only where the decision selects it.
+    Next {
+        update: UpdateId,
+        arm: Option<u32>,
+        state: StateId,
+    },
 }
 
 /// An update block and the States it writes.
 ///
 /// An update is an atomic transition. All next values are computed from the
 /// States at one step, then take effect together as the run advances to the
-/// next step.
+/// next step. A State the selected arm does not write keeps its value.
 ///
 /// Decide: which update a run performs next when a program has several. A
 /// runtime that takes them in declared order, one for each step, is
@@ -618,6 +627,8 @@ pub enum Demand {
 #[derive(Clone, Debug)]
 pub struct Update {
     pub id: UpdateId,
+    /// The update's write set: each State it writes, once. A conditional
+    /// update writes each of them on at least one arm.
     pub writes: Vec<StateId>,
     /// Absent for unconditional State writes.
     pub decision: Option<StepDecision>,
@@ -642,10 +653,20 @@ pub struct StepArm {
 
 #[derive(Clone, Debug)]
 pub enum StepAction {
-    /// Publish the update's entire fixed write set and advance one step.
-    Commit,
-    /// Keep the last committed State and execute these commands in order.
-    Recover(Vec<RecoveryCommand>),
+    /// Give the States in `writes` their next values together and advance
+    /// one step. `writes` is part of the update's write set, each State
+    /// once, and each next value is a [`Demand::Next`] with this arm's
+    /// index. An arm that writes no State still advances the step.
+    Commit { writes: Vec<StateId> },
+    /// Retain State and end execution at this boundary.
+    ///
+    /// An arm that exits does not advance the step. The run ends at the
+    /// last committed step. An advance that ends at
+    /// [`execution::Boundary::Exit`] counts no step for the exit, and the
+    /// exit adds no zone work. An `until` predicate is tested at each
+    /// committed step before the next decision is read, so a predicate
+    /// that holds stops the run before any exit can be selected.
+    Exit,
 }
 
 /// Immutable authored text shared by diagnostics for one accepted source.
@@ -662,22 +683,10 @@ pub struct WrittenRange {
     pub bytes: std::ops::Range<usize>,
 }
 
-/// A literal recovery command checked in its declaring program.
-#[derive(Clone, Debug)]
-pub struct RecoveryCommand {
-    pub location: WrittenRange,
-    pub command: RecoveryAction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum RecoveryAction {
-    /// Replace the effective Param with the literal encoded for its kind.
-    Set { param: ParamId, value: Datum },
-    /// Finish execution at the last committed step.
-    Exit,
-}
-
-/// Why a supplier's step decision cannot be used.
+/// Why a supplier's step decision cannot be used. `Writes`: the write set is
+/// empty, repeats a State, names one not declared, or holds one that no arm
+/// writes. `ArmWrites`: the arm writes a State outside the write set, or one
+/// twice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionDefect {
     Kind,
@@ -685,7 +694,7 @@ pub enum DecisionDefect {
     Arms,
     Variant { arm: usize },
     Location { arm: usize },
-    Command { arm: usize, command: usize },
+    ArmWrites { arm: usize },
 }
 
 /// A document default for counting the work of an accepted update. The
@@ -1697,10 +1706,10 @@ pub enum Consumer {
 ///
 /// One evaluation says nothing about a sequence of them. The maps are one
 /// update only when the outputs are the next values of exactly the States
-/// one update writes, and every input is a Param or a State. An input whose
-/// node is derived changes whenever what it derives from does, and a State
-/// the same update writes but the unit does not compute would be left
-/// behind.
+/// one update writes, on one arm where it has a decision, and every input
+/// is a Param or a State. An input whose node is derived changes whenever
+/// what it derives from does, and a State the same arm writes but the unit
+/// does not compute would be left behind.
 ///
 /// It says nothing about storage. A field is named by a port or declared as
 /// scratch, and a scalar within an element by its leaf, never by a plane, an
@@ -2752,7 +2761,10 @@ pub mod execution {
     //!
     //! This module's [`Demand`] and [`Fault`] are not the crate's
     //! [`Demand`](crate::Demand), a computation requested of a supplier, or
-    //! a device's [`Fault`](crate::backend::Fault).
+    //! a device's [`Fault`](crate::backend::Fault). A session names what it
+    //! wants by a [`Root`], which names a next value by its update and State
+    //! alone; the engine resolves it to the arm the update's decision selects
+    //! and asks its provider for that arm's next value.
     //!
     //! Gap: the schemas of the JSON that [`Procedure::write_json`] and
     //! [`Receipt::write_execution_json`] write.
@@ -2808,6 +2820,10 @@ pub mod execution {
         /// it declines is not a refusal: the reason accompanies the unit in
         /// [`Artifact::Stages`], which still runs by its stages, where a
         /// refusal would lose that route.
+        ///
+        /// A next value is a root with its arm, so an arm's artifact is
+        /// looked up, and its outputs identified, by that arm. Identical
+        /// code for two arms may still share backing.
         fn artifact(&self, roots: &[c::Demand], target: c::Target) -> Result<Artifact, c::Report>;
     }
 
@@ -2882,10 +2898,30 @@ pub mod execution {
         },
     }
 
+    /// A value a session asks for. A next value is named by its update and
+    /// State alone, and the caller names no arm: the engine resolves it on
+    /// the attempt's entry snapshot to the arm the update's decision
+    /// selects, and asks its provider for that arm's next value
+    /// ([`c::Demand::Next`]). Results and captures carry the caller's roots,
+    /// in the caller's order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    pub enum Root {
+        /// The current value of a derived node, Param or State.
+        Value(c::Node),
+        /// A State's initial value.
+        Initial(c::StateId),
+        /// A Param's default value.
+        Default(c::ParamId),
+        /// The next value the update gives the State from the entry snapshot.
+        Next {
+            update: c::UpdateId,
+            state: c::StateId,
+        },
+    }
+
     /// What a session asks an engine to prepare and execute.
     pub enum Demand<'a> {
-        /// The values of `roots`, demands of the provider's program, computed
-        /// together and given in their order.
+        /// The values of `roots`, computed together and given in their order.
         ///
         /// `updates` holds the declaration of each update whose next value a
         /// root requests, from the snapshot's accepted program, as an
@@ -2893,41 +2929,64 @@ pub mod execution {
         /// another caller may pass just those its roots request. Admission
         /// finds each requested update's one declaration there, and refuses a
         /// request, naming it, whose update is missing or declared more than
-        /// once or does not write its State; updates that no root requests
-        /// add nothing. As in an advance, a conditional update's decision is
-        /// evaluated on the entry snapshot before the next values it guards,
-        /// once for all of them, and an invalid decision is a fault.
-        /// Decisions are taken in order of first request, stopping at the
-        /// first that selects a recovery arm, which gives
-        /// [`Candidate::InactiveNext`]; otherwise only the requested values
-        /// and what they depend on are computed. Requesting a next value
-        /// advances nothing. Within an attempt, the next values of one update
-        /// share its decision, reused only while the inputs it depends on
-        /// remain valid; a resumption continues the same attempt. Each
-        /// independent attempt decides again, including one whose candidate
-        /// the session does not publish.
+        /// once or whose write set does not hold its State; updates that no
+        /// root requests add nothing.
+        ///
+        /// Before any next value is computed, the roots are walked in order.
+        /// At a conditional update's first requested next value its decision
+        /// is evaluated on the entry snapshot and validated once: a result
+        /// that is not a scalar Int in an I32 layout, or a tag that indexes
+        /// no arm, is a fault. Every requested next value of that update is
+        /// checked against the arm the decision selects. The first root whose
+        /// State that arm does not write, an arm that exits included, gives
+        /// [`Candidate::InactiveNext`], and the walk stops there; no decision
+        /// of an update first requested after it is read. An update without a
+        /// decision has none to read. During the walk only work needed by the
+        /// decisions reached so far may run.
+        ///
+        /// After the entire walk succeeds, the requested roots and what they
+        /// depend on are computed, values, initial values and defaults among
+        /// them. The next values requested of each selected arm are requested
+        /// together, as one group of that arm; a group holds only the States
+        /// requested, never the arm's other writes. Every result is given in
+        /// the caller's order, a repeated root at each of its positions, and
+        /// a decision's selector also requested as a value is given as
+        /// exactly the value the decision read, whichever of the two comes
+        /// first. Requesting a next value advances nothing. A decision read
+        /// in an attempt holds for the rest of it, a resumption included;
+        /// each independent request decides afresh, including one whose
+        /// candidate the session does not publish.
         Values {
-            roots: &'a [c::Demand],
+            roots: &'a [Root],
             updates: &'a [c::Update],
         },
         /// Advance the run by successive updates. The complete checked update
-        /// gives its write set, its decision and its recovery arms; a
-        /// decision is evaluated before the next values it guards. `until` is
-        /// the stop predicate, tested on entry and after each complete
-        /// update. `zones` is the active expression that counts each update's
-        /// work, with the provider's evidence of when it can change.
+        /// gives its write set and its decision, with each arm's writes. The
+        /// decision is resolved for each update on its input snapshot, and
+        /// validated as for [`Demand::Values`], before any next value; a
+        /// decision resolved at one boundary may serve a later one only where
+        /// its dependencies are proved unchanged. The selected arm's whole
+        /// write set is computed from that same input, and the update's
+        /// writes take effect together in the engine's private snapshot. An
+        /// empty [`c::StepAction::Commit`] needs no next-value artifact and
+        /// advances one step. An update without a decision computes its write
+        /// set without resolving one. The advance ends at an arm that exits.
+        /// `until` is the stop predicate, tested on entry and after each
+        /// complete update. `zones` is the active expression that counts each
+        /// update's work, with the provider's evidence of when it can change.
         Advance {
             update: &'a c::Update,
             until: Option<c::Node>,
             zones: Option<(c::Expression, c::WorkCount)>,
         },
-        /// A part of one root's value, with `updates` as for
-        /// [`Demand::Values`].
+        /// A part of one root's value, with `updates` and the resolution of
+        /// a next value as for [`Demand::Values`]. Observing advances
+        /// nothing.
         ///
         /// Gap: observing, in a program that an accepted edit replaced, a
         /// root that was not prepared before the edit.
         Observe {
-            root: c::Demand,
+            root: Root,
             what: Projection,
             updates: &'a [c::Update],
         },
@@ -2939,7 +2998,10 @@ pub mod execution {
     pub trait Procedure {
         /// A schedule. Passed back to [`Engine::prepare`] as its forced pin,
         /// it makes the procedure follow the same schedule, on new inputs as
-        /// on these.
+        /// on these. It identifies the ordered roots, each decision's
+        /// selector, the declared writes of each arm, an arm that exits told
+        /// apart from one that writes nothing, and the schedule of each
+        /// branch, so the procedure follows whichever arm new inputs select.
         type Pin;
 
         /// The schedule this procedure follows.
@@ -2993,8 +3055,9 @@ pub mod execution {
         /// order.
         fn visit_launches(&self, visit: &mut dyn FnMut(u32));
 
-        /// The attempt as JSON: its procedure, what it issued and retired,
-        /// every fault its device reported with its scope, and its counters.
+        /// The attempt as JSON: its procedure, the arm each decision
+        /// selected, what it issued and retired, every fault its device
+        /// reported with its scope, and its counters.
         /// A refused submission is recorded as refused, and a failure after
         /// issue keeps what was issued.
         fn write_execution_json(&self, out: &mut dyn io::Write) -> io::Result<()>;
@@ -3020,9 +3083,11 @@ pub mod execution {
         Deadline,
         /// Where the stop predicate held, at this step.
         Predicate(c::Step),
-        /// Where an update's decision selected a recovery arm: the snapshot
-        /// the decision read, the update, and the arm.
-        Recovery {
+        /// Where an update's decision selected an arm that exits: the
+        /// snapshot the decision read, the update, and the arm. `input` is
+        /// the snapshot at the step the eligible prefix reached. The exit
+        /// counts no step ([`c::StepAction::Exit`]).
+        Exit {
             input: SnapshotId,
             update: c::UpdateId,
             arm: u32,
@@ -3031,30 +3096,33 @@ pub mod execution {
 
     /// A result the session may publish. An engine publishes nothing.
     pub enum Candidate<V, C> {
-        /// The values a [`Demand::Values`] asked for.
-        Values(Vec<(c::Demand, V)>),
+        /// The values a [`Demand::Values`] asked for, each with the caller's
+        /// root, in the caller's order.
+        Values(Vec<(Root, V)>),
         /// The change from the entry snapshot to the last complete boundary:
         /// `eligible` updates, each of which read one immutable snapshot and
-        /// formed its complete write set, with every logical boundary
-        /// between them checked. `final_writes` is empty when `eligible` is
-        /// zero, and is otherwise exactly the update's write set. A session
-        /// that publishes it installs every write at once and advances the
-        /// step once for each eligible update.
+        /// formed the complete writes of its selected arm, with every
+        /// logical boundary between them checked. `final_writes` holds each
+        /// State that an eligible update wrote, once, in the order of the
+        /// update's write set, with its value at the last complete boundary.
+        /// A session that publishes it installs every write of this eligible
+        /// prefix at once, and the step it reaches is the entry's step plus
+        /// `eligible`.
         Advance {
             eligible: u64,
             final_writes: Vec<(c::StateId, V)>,
             end: Boundary,
         },
-        /// An owned projection of a root's value, tagged with the root and
-        /// the region and leaves it covers.
+        /// An owned projection of a root's value, tagged with the caller's
+        /// root and the region and leaves it covers.
         Capture(C),
         /// A requested next value is inactive: on the entry snapshot, the
-        /// decision of `update` selected recovery arm `arm`. `state` is the
-        /// first request it affects, in request order. It carries no values,
-        /// writes, step advance or recovery commands; the session takes
-        /// the recovery's text and place from the update's declaration, and
-        /// the receipt records the decision's work. Only an advance ends at
-        /// [`Boundary::Recovery`].
+        /// decision of `update` selected arm `arm`, which exits or does not
+        /// write `state`. `state` is the first such request, in request
+        /// order, as [`Demand::Values`] walks them. It carries no values,
+        /// writes or step advance; the session takes the arm's text and
+        /// place from the update's declaration, and the receipt records the
+        /// decision's work. Only an advance ends at [`Boundary::Exit`].
         InactiveNext {
             update: c::UpdateId,
             state: c::StateId,
@@ -3239,6 +3307,19 @@ pub mod execution {
         /// `worker_cap` workers. A forced pin that does not apply refuses the
         /// demand, and no work is issued.
         ///
+        /// This is the only call that asks the provider: [`Engine::execute`]
+        /// and [`Engine::resume`] run what it prepared. Admission checks each
+        /// next value a root requests against its update's declaration and
+        /// write set. Preparation may look at every arm a decision can
+        /// select, but the unit of one arm takes none of another arm's
+        /// private ports or imports. A refusal of one arm's artifact by the
+        /// provider or the device stays with that arm's branch, so an attempt
+        /// that selects a usable arm runs, and one that selects the refused
+        /// arm fails with that refusal. Invalid program metadata and
+        /// maintenance of the whole device refuse the preparation itself.
+        ///
+        /// Gap: preparing no code at all for an arm that inputs never select.
+        ///
         /// Before preparing code anew on its device, the engine releases what
         /// is due, first any preparation that only its cache holds, and
         /// counts the live prepared code: what surviving plans and attempts
@@ -3280,7 +3361,8 @@ pub mod execution {
 
         /// Run one slice of `plan` on `input`, spending `grant`. The
         /// procedure's guards are checked against the input before anything
-        /// is issued.
+        /// is issued. An arm its decisions do not select brings no data,
+        /// allocation, launch or fault of its own into the attempt.
         fn execute(
             &self,
             plan: &Self::Plan,
