@@ -2887,21 +2887,6 @@ pub mod execution {
         Owned(Snapshot<V, F>),
     }
 
-    impl<V, F> Entry<'_, V, F> {
-        pub fn snapshot(&self) -> &Snapshot<V, F> {
-            match self {
-                Self::Borrowed(snapshot) => snapshot,
-                Self::Owned(snapshot) => snapshot,
-            }
-        }
-    }
-
-    impl<'a, V, F> From<&'a Snapshot<V, F>> for Entry<'a, V, F> {
-        fn from(snapshot: &'a Snapshot<V, F>) -> Self {
-            Self::Borrowed(snapshot)
-        }
-    }
-
     /// What part of a root's value an observation returns. Each part is
     /// computed by the same demand and execution as the whole value.
     pub enum Projection {

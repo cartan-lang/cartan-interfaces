@@ -8,6 +8,21 @@ use super::backend::{
 use super::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+impl<V, F> execution::Entry<'_, V, F> {
+    pub fn snapshot(&self) -> &execution::Snapshot<V, F> {
+        match self {
+            Self::Borrowed(snapshot) => snapshot,
+            Self::Owned(snapshot) => snapshot,
+        }
+    }
+}
+
+impl<'a, V, F> From<&'a execution::Snapshot<V, F>> for execution::Entry<'a, V, F> {
+    fn from(snapshot: &'a execution::Snapshot<V, F>) -> Self {
+        Self::Borrowed(snapshot)
+    }
+}
+
 impl Update {
     /// Validate the update's write set, with or without a decision, and the
     /// parts of its decision known from the accepted program. The supplied
