@@ -2277,6 +2277,59 @@ mod unit {
         }
 
         #[test]
+        fn extent_relation_checks_both_input_ports_axis_and_uniqueness() {
+            let mut unit = stencil(at(0));
+            let integer = unit.kinds.fiber(Fiber::Int);
+            let kind = unit.kinds.define(Kind::Fiber(integer));
+            let layout = unit.layouts.define(Layout::Scalar(Scalar::I32));
+            unit.inputs.push(InputPort {
+                node: Node::Derived(DerivedId(61)),
+                kind,
+                layout,
+                shape: vec![],
+                planes: vec![Slot(2)],
+                assumes: vec![],
+            });
+            unit.storage.push(Storage::Input(need(4, vec![])));
+            let relation = SiteAxisExtent {
+                scalar_input: 1,
+                domain_input: 0,
+                axis: 1,
+            };
+            let validate = |extents| {
+                EmittedSites::try_new_with_axis_extents(
+                    emitted(unit.clone(), Code::Metal(String::new())),
+                    laplacian(),
+                    SiteCode::Metal(String::new()),
+                    extents,
+                )
+                .map(|s| s.axis_extents().to_vec())
+                .map_err(|r| r.defect)
+            };
+            assert_eq!(validate(vec![relation]), Ok(vec![relation]));
+            for bad in [
+                SiteAxisExtent {
+                    scalar_input: 0,
+                    ..relation
+                },
+                SiteAxisExtent {
+                    domain_input: 1,
+                    ..relation
+                },
+                SiteAxisExtent {
+                    axis: 2,
+                    ..relation
+                },
+            ] {
+                assert_eq!(validate(vec![bad]), Err(SiteDefect::AxisExtent(0)));
+            }
+            assert_eq!(
+                validate(vec![relation, relation]),
+                Err(SiteDefect::AxisExtent(1))
+            );
+        }
+
+        #[test]
         fn site_code_is_for_the_target_of_the_units_code() {
             let refused = |code: Code, sites: SiteCode| {
                 let unit = emitted(stencil(at(0)), code);

@@ -2059,6 +2059,16 @@ impl EmittedSites {
     /// together; or refuse, with the first defect in the order
     /// [`SiteDefect`] states, and hand the unit back.
     pub fn try_new(emitted: Emitted, sites: Sites, code: SiteCode) -> Result<Self, SiteRefusal> {
+        Self::try_new_with_axis_extents(emitted, sites, code, Vec::new())
+    }
+
+    /// Check the ordinary site bundle and its optional scalar extent relations.
+    pub fn try_new_with_axis_extents(
+        emitted: Emitted,
+        sites: Sites,
+        code: SiteCode,
+        axis_extents: Vec<SiteAxisExtent>,
+    ) -> Result<Self, SiteRefusal> {
         let same_target = matches!(
             (&emitted.code, &code),
             (Code::Wasm(_), SiteCode::Wasm(_))
@@ -2067,6 +2077,7 @@ impl EmittedSites {
         );
         let checked = if same_target {
             consistent(&emitted.unit, &sites)
+                .and_then(|()| check_axis_extents(&emitted.unit, &axis_extents))
         } else {
             Err(SiteDefect::Target)
         };
@@ -2075,6 +2086,7 @@ impl EmittedSites {
                 emitted,
                 sites,
                 code,
+                axis_extents,
             }),
             Err(defect) => Err(SiteRefusal { defect, emitted }),
         }
@@ -2096,6 +2108,11 @@ impl EmittedSites {
         &self.sites
     }
 
+    /// Scalar extent relations checked against the ordinary input ports.
+    pub fn axis_extents(&self) -> &[SiteAxisExtent] {
+        &self.axis_extents
+    }
+
     /// The functions, for the target of the unit's code.
     pub fn code(&self) -> &SiteCode {
         &self.code
@@ -2106,9 +2123,51 @@ impl EmittedSites {
     /// to [`Backend::prepare`] once and keep the description and the site
     /// code beside the checked unit it holds. The parts leave the bundle,
     /// and only [`EmittedSites::try_new`] puts parts together again.
+    /// Read the optional extent relations before taking the parts when
+    /// specializing inputs. The ordinary unit still binds every scalar.
     pub fn into_parts(self) -> (Emitted, Sites, SiteCode) {
         (self.emitted, self.sites, self.code)
     }
+}
+
+fn check_axis_extents(checked: &Checked, extents: &[SiteAxisExtent]) -> Result<(), SiteDefect> {
+    let unit = checked.unit();
+    let mut seen = HashSet::new();
+    for (index, relation) in extents.iter().enumerate() {
+        let defect = SiteDefect::AxisExtent(index as u32);
+        let scalar = unit
+            .inputs
+            .get(relation.scalar_input as usize)
+            .ok_or(defect)?;
+        let domain = unit
+            .inputs
+            .get(relation.domain_input as usize)
+            .ok_or(defect)?;
+        if !seen.insert(relation.scalar_input)
+            || !matches!(scalar.node, Node::Derived(_))
+            || !matches!(unit.kinds.get(scalar.kind), Some(Kind::Fiber(f)) if unit.kinds.get_fiber(*f) == Some(&Fiber::Int))
+            || unit.layouts.get(scalar.layout) != Some(&Layout::Scalar(Scalar::I32))
+        {
+            return Err(defect);
+        }
+        let Some(Kind::Array { axes, .. }) = unit.kinds.get(domain.kind) else {
+            return Err(defect);
+        };
+        let axis = relation.axis as usize;
+        if axis >= axes.len() {
+            return Err(defect);
+        }
+        match domain.shape.as_slice() {
+            [ShapeEntry::Runtime(shape)]
+                if matches!(checked.producer(*shape), Some(Producer::Input(_))) => {}
+            [ShapeEntry::Fixed(ShapeValue::Domain(values))]
+                if values
+                    .get(axis)
+                    .is_some_and(|value| i32::try_from(value.extent).is_ok()) => {}
+            _ => return Err(defect),
+        }
+    }
+    Ok(())
 }
 
 /// Check a description against its unit, after the target.

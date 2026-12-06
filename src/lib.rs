@@ -1770,6 +1770,17 @@ pub enum SiteField {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Leaf(pub u32);
 
+/// A derived Int scalar input whose value the supplier proves equals the
+/// extent of one axis of another input's Array domain whenever that extent
+/// fits I32. Port and axis numbers are zero-based. An executor may replace
+/// the scalar with the extent only after checking exact representability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SiteAxisExtent {
+    pub scalar_input: u32,
+    pub domain_input: u32,
+    pub axis: u32,
+}
+
 /// One argument of a site function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operand {
@@ -1887,6 +1898,9 @@ pub enum SiteDefect {
     /// A leaf of an output or scratch field is yielded by no result of any
     /// map, or by more than one, counting every result of every map.
     Written { field: u32, leaf: Leaf },
+    /// An extent relation names an incompatible port, axis or fixed value,
+    /// or repeats a scalar input. The index is in the supplied relations.
+    AxisExtent(u32),
 }
 
 /// Code for the functions of a [`Sites`] description, one for each map,
@@ -1961,6 +1975,7 @@ pub struct EmittedSites {
     emitted: Emitted,
     sites: Sites,
     code: SiteCode,
+    axis_extents: Vec<SiteAxisExtent>,
 }
 
 /// A description that [`EmittedSites::try_new`] refused: the first defect
