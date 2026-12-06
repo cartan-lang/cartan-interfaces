@@ -2879,6 +2879,29 @@ pub mod execution {
         pub inputs: Vec<(c::Node, Binding<V, F>)>,
     }
 
+    /// The caller may transfer its entry to an admitted attempt. After its last
+    /// read the engine may release a transferred value. Independent holders
+    /// keep their immutable values. A failed consuming advance can end the run.
+    pub enum Entry<'a, V, F> {
+        Borrowed(&'a Snapshot<V, F>),
+        Owned(Snapshot<V, F>),
+    }
+
+    impl<V, F> Entry<'_, V, F> {
+        pub fn snapshot(&self) -> &Snapshot<V, F> {
+            match self {
+                Self::Borrowed(snapshot) => snapshot,
+                Self::Owned(snapshot) => snapshot,
+            }
+        }
+    }
+
+    impl<'a, V, F> From<&'a Snapshot<V, F>> for Entry<'a, V, F> {
+        fn from(snapshot: &'a Snapshot<V, F>) -> Self {
+            Self::Borrowed(snapshot)
+        }
+    }
+
     /// What part of a root's value an observation returns. Each part is
     /// computed by the same demand and execution as the whole value.
     pub enum Projection {
@@ -3137,7 +3160,8 @@ pub mod execution {
         pub stop: c::Stop,
         pub diagnostic: c::Report,
         /// Whether every value held on entry still has a usable backing: for
-        /// an attempt, each value it started from; for maintenance, each value
+        /// a borrowed entry, each value it started from; false is permitted
+        /// once ownership of an entry has transferred. For maintenance, each value
         /// the account held. A valid copy that survives keeps a value usable.
         pub entry_intact: bool,
     }
@@ -3363,13 +3387,16 @@ pub mod execution {
         /// procedure's guards are checked against the input before anything
         /// is issued. An arm its decisions do not select brings no data,
         /// allocation, launch or fault of its own into the attempt.
-        fn execute(
+        fn execute<'a>(
             &self,
             plan: &Self::Plan,
-            input: &Snapshot<Self::Value, Self::Fresh>,
+            input: impl Into<Entry<'a, Self::Value, Self::Fresh>>,
             slice: Slice,
             grant: Self::Grant,
-        ) -> Progress<Self>;
+        ) -> Progress<Self>
+        where
+            Self::Value: 'a,
+            Self::Fresh: 'a;
 
         /// Continue a suspended attempt with a new slice and grant. The
         /// attempt's origin and the grant are checked again, and the slice is
