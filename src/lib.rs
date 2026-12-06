@@ -2783,6 +2783,14 @@ pub mod execution {
         time::Duration,
     };
 
+    /// Version 1 of the explicitly requested cooperative Metal tile schedule.
+    /// Width and height count sites along the innermost and next axes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MetalTile {
+        pub width: u32,
+        pub height: u32,
+    }
+
     /// The source of checked artifacts for one accepted program: a compiler,
     /// or a reader of artifacts written earlier. It prepares only, and runs
     /// nothing.
@@ -2813,6 +2821,13 @@ pub mod execution {
         /// numerical profile, and any accepted choice on the language's side
         /// that still affects the checked artifact.
         fn emission_options(&self) -> [u8; 32];
+
+        /// The explicit tile selection for these ordered roots and target.
+        /// A requested tile must be realized or refused. Its geometry and
+        /// selection participate in the preparation identity.
+        fn metal_tile(&self, _roots: &[c::Demand], _target: c::Target) -> Option<MetalTile> {
+            None
+        }
 
         /// The artifact that computes `roots` together for `target`, in every
         /// form the provider has for it from one lookup. A request the
