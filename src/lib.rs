@@ -3090,14 +3090,18 @@ pub mod execution {
         fn attempt(&self) -> u64;
 
         /// Each operation executed, by its identity in the plan, in issue
-        /// order.
+        /// order. If a device or allocation failure ends an owned fixed-count
+        /// advance, the receipt may omit launches from the failed batch.
         fn visit_launches(&self, visit: &mut dyn FnMut(u32));
 
         /// The attempt as JSON: its procedure, the arm each decision
         /// selected, what it issued and retired, every fault its device
         /// reported with its scope, and its counters.
         /// A refused submission is recorded as refused, and a failure after
-        /// issue keeps what was issued.
+        /// issue keeps what was issued, subject to the failed-batch exception
+        /// in [`Self::visit_launches`]. For that batch the device's reported
+        /// fault scope suffices. The receipt need not identify a failing
+        /// logical update or reconstruct a completed prefix.
         fn write_execution_json(&self, out: &mut dyn io::Write) -> io::Result<()>;
     }
 
