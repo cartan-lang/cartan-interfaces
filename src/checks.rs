@@ -2590,6 +2590,10 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).target()
     }
 
+    fn supports_request_settlement(&self) -> bool {
+        (**self).supports_request_settlement()
+    }
+
     fn now(&self) -> std::time::Duration {
         (**self).now()
     }

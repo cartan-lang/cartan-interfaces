@@ -2478,6 +2478,13 @@ pub mod backend {
     pub trait Backend {
         fn target(&self) -> Target;
 
+        /// Whether issued launches are reported in submission order and
+        /// [`Self::finish`] drains the entire group even on failure. A caller
+        /// can then queue an ordered request and check its result at the end.
+        fn supports_request_settlement(&self) -> bool {
+            false
+        }
+
         /// The host's elapsed time: a monotonic reading from an origin fixed for
         /// this backend, which is where the runtime and a session take every
         /// duration they report or pace themselves by. It is the host's clock

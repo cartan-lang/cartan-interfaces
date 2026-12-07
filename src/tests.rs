@@ -3148,6 +3148,10 @@ mod backend {
             Target::Wasm
         }
 
+        fn supports_request_settlement(&self) -> bool {
+            true
+        }
+
         fn now(&self) -> Duration {
             Duration::ZERO
         }
@@ -3281,6 +3285,7 @@ mod backend {
     #[test]
     fn a_boxed_device_answers_each_query_as_the_device_does() {
         fn answers(device: &mut impl Backend) {
+            assert!(device.supports_request_settlement());
             let frame = [0; 4];
             let submit = |keep| RunOperation::Submit {
                 prepared: Prepared(1),
