@@ -3075,7 +3075,7 @@ fn native_launch_dimensions_preserve_the_inner_axes_and_count_every_site() {
 
 mod backend {
     use crate::backend::*;
-    use crate::{Checked, Code, Memory, ShapeValue, Target};
+    use crate::{Checked, Code, Memory, Region, ShapeValue, Target};
     use std::time::Duration;
 
     /// Fast entries follow every stage's own; a stage launches its fast
@@ -3247,6 +3247,15 @@ mod backend {
             Ok(())
         }
 
+        fn retain_read(
+            &mut self,
+            region: Region<Memory>,
+            bytes: u64,
+            keep: std::sync::Arc<dyn Send + Sync>,
+        ) -> Result<Option<NativeRead>, Fault> {
+            Ok(Some(Box::new((region, bytes, keep))))
+        }
+
         fn write(&mut self, _: Memory, _: u64, _: &[u8]) -> Result<(), Fault> {
             Ok(())
         }
@@ -3286,6 +3295,22 @@ mod backend {
     fn a_boxed_device_answers_each_query_as_the_device_does() {
         fn answers(device: &mut impl Backend) {
             assert!(device.supports_request_settlement());
+            let region = Region {
+                base: Memory::Linear,
+                offset: 24,
+            };
+            let keep = std::sync::Arc::new(());
+            let native = device
+                .retain_read(region, 64, keep.clone())
+                .unwrap()
+                .unwrap();
+            assert_eq!(std::sync::Arc::strong_count(&keep), 2);
+            let native = native
+                .downcast::<(Region<Memory>, u64, std::sync::Arc<dyn Send + Sync>)>()
+                .unwrap();
+            assert_eq!((native.0, native.1), (region, 64));
+            drop(native);
+            assert_eq!(std::sync::Arc::strong_count(&keep), 1);
             let frame = [0; 4];
             let submit = |keep| RunOperation::Submit {
                 prepared: Prepared(1),

@@ -2327,6 +2327,12 @@ pub mod backend {
 
     use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target};
 
+    /// An in-process native read binding. Its concrete platform type identifies
+    /// the device, physical allocation and region; no raw pointer ABI is implied.
+    /// The consumer retains it through terminal completion of every GPU read,
+    /// including submitted work whose caller abandons its handle.
+    pub type NativeRead = Box<dyn std::any::Any>;
+
     /// Code prepared for one unit, as the backend numbers it. A number whose
     /// code has become unusable fails explicitly, and never stands for other
     /// code.
@@ -2639,6 +2645,24 @@ pub mod backend {
         /// Copy bytes out of a memory. Nothing is in flight. On failure the
         /// destination is unspecified and must not be decoded or published.
         fn read(&self, memory: Memory, offset: u64, bytes: &mut [u8]) -> Result<(), Fault>;
+
+        /// Retain a settled region for a compatible native reader. `keep` pins
+        /// its immutable logical allocation and is used only by retaining or
+        /// dropping it. The returned binding also pins the exact physical
+        /// allocation, even if later growth preserves offsets in a replacement.
+        /// Nothing is read, issued or waited for, and no run storage is allocated.
+        /// Unsupported, empty or temporarily unavailable reads return `None`.
+        /// An invalid region fails before retaining anything. Physical storage
+        /// kept after replacement remains charged once by `retained_run_bytes`
+        /// until its last reader completes. Its growth cost is priced normally.
+        fn retain_read(
+            &mut self,
+            _region: super::Region<Memory>,
+            _bytes: u64,
+            _keep: std::sync::Arc<dyn Send + Sync>,
+        ) -> Result<Option<NativeRead>, Fault> {
+            Ok(None)
+        }
 
         /// Copy bytes into a memory. Nothing is in flight. Success establishes
         /// completion; a failed write must not be accepted as a new value.

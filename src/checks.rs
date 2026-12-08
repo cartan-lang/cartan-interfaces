@@ -2671,6 +2671,15 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).read(memory, offset, bytes)
     }
 
+    fn retain_read(
+        &mut self,
+        region: Region<Memory>,
+        bytes: u64,
+        keep: std::sync::Arc<dyn Send + Sync>,
+    ) -> Result<Option<backend::NativeRead>, Fault> {
+        (**self).retain_read(region, bytes, keep)
+    }
+
     fn write(&mut self, memory: Memory, offset: u64, bytes: &[u8]) -> Result<(), Fault> {
         (**self).write(memory, offset, bytes)
     }
