@@ -3402,3 +3402,110 @@ mod backend {
         );
     }
 }
+
+mod notation {
+    use crate::*;
+
+    fn real(value: f64) -> String {
+        Datum::Real(value).notation()
+    }
+
+    #[test]
+    fn reals_keep_the_session_precision_and_exponent_thresholds() {
+        assert_eq!(real(256.0), "256.0");
+        assert_eq!(real(12.566370964050293), "12.5664");
+        assert_eq!(real(0.1 + 0.2), "0.3");
+        assert_eq!(real(-0.0), "-0.0");
+        assert_eq!(real(1.5e-7), "1.5e-7");
+        assert_eq!(real(0.0001), "0.0001");
+        assert_eq!(real(0.00001), "1e-5");
+        assert_eq!(real(123456.7), "123456.7");
+        assert_eq!(real(1000000.0), "1e6");
+        assert_eq!(real(123456789.0), "1.23457e8");
+        assert_eq!(real(f64::NAN), "nan");
+        assert_eq!(real(f64::NEG_INFINITY), "-inf");
+    }
+
+    #[test]
+    fn a_range_is_written_as_source_writes_it() {
+        let range = |form, lower, upper| RangeValue { form, lower, upper };
+        assert_eq!(range(AxisKind::Closed, Some(0), Some(8)).notation(), "0..8");
+        assert_eq!(
+            range(AxisKind::Periodic, Some(0), Some(8)).notation(),
+            "..0..8"
+        );
+        assert_eq!(range(AxisKind::OpenAbove, Some(2), None).notation(), "2..");
+        assert_eq!(
+            range(AxisKind::Closed, Some(0), Some(1 << 31)).notation(),
+            "0..=2147483647"
+        );
+    }
+
+    #[test]
+    fn a_statement_names_the_value_its_kind_and_its_content() {
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let fiber = Content::Fiber {
+            components: names(&["a", "b", "c", "d"]),
+            values: vec![256.0, 128.0, 64.0, 32.0]
+                .into_iter()
+                .map(Datum::Real)
+                .collect(),
+        };
+        assert_eq!(
+            fiber.statement("main", "(a: Real, b: Real, c: Real, d: Real)"),
+            "main: (a: Real, b: Real, c: Real, d: Real) = (a: 256.0, b: 128.0, c: 64.0, d: 32.0)"
+        );
+        let mixed = Content::Struct(vec![
+            (
+                "x".into(),
+                Content::Present(Box::new(Content::Scalar(Datum::Bool(true)))),
+            ),
+            (
+                "y".into(),
+                Content::Tuple(vec![Content::Absent, Content::String("a\"b\n".into())]),
+            ),
+        ]);
+        assert_eq!(
+            mixed.notation(),
+            "{x: present(true), y: [absent, \"a\\\"b\\n\"]}"
+        );
+        let axes = vec![RangeValue {
+            form: AxisKind::Closed,
+            lower: Some(0),
+            upper: Some(2),
+        }];
+        assert_eq!(
+            Content::ArraySummary(axes.clone()).statement("u", "Array<Real, 1>"),
+            "u: Array<Real, 1>  (domain [0..2])"
+        );
+        let array = Content::Array {
+            domain: axes,
+            components: names(&["0"]),
+            sites: vec![vec![Datum::Real(0.5)], vec![Datum::Real(1.0)]],
+        };
+        assert_eq!(array.notation(), "domain [0..2]\n0.5\n1.0");
+    }
+
+    #[test]
+    fn a_single_component_keeps_its_name_in_a_fiber() {
+        let components = vec!["a".into()];
+        let values = vec![Datum::Int(1)];
+        assert_eq!(Content::site_notation(&components, &values), "1");
+        let fiber = Content::Fiber { components, values };
+        for label in ["a\nb", "a\rb"] {
+            assert_eq!(
+                fiber.statement(label, "(a: Int)"),
+                "result: (a: Int) = (a: 1)"
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_strings_escape_json_controls_and_preserve_other_unicode() {
+        let text = "\"\\/\x08\x0c\n\r\t\0\x1f\x7f\u{85}λ";
+        assert_eq!(
+            Content::String(text.into()).notation(),
+            "\"\\\"\\\\/\\b\\f\\n\\r\\t\\u0000\\u001f\x7f\u{85}λ\""
+        );
+    }
+}

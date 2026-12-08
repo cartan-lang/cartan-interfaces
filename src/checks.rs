@@ -561,6 +561,173 @@ impl AxisKind {
     }
 }
 
+impl Datum {
+    /// The scalar in Cartan notation. Finite Reals keep a fractional
+    /// part or an exponent so they can be distinguished from Ints.
+    pub fn notation(self) -> String {
+        match self {
+            Datum::Bool(value) => value.to_string(),
+            Datum::Int(value) => value.to_string(),
+            Datum::Real(value) => real_notation(value),
+        }
+    }
+}
+
+fn real_notation(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "inf" } else { "-inf" }.into();
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0"
+        } else {
+            "0.0"
+        }
+        .into();
+    }
+    let scientific = format!("{value:.5e}");
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if !(-4..6).contains(&exponent) {
+        let mantissa = mantissa.trim_end_matches('0').trim_end_matches('.');
+        return format!("{mantissa}e{exponent}");
+    }
+    let decimals = (5 - exponent).max(1) as usize;
+    let fixed = format!("{value:.decimals$}");
+    let trimmed = fixed.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.into()
+    }
+}
+
+impl RangeValue {
+    /// The Range written as a document would write it.
+    pub fn notation(&self) -> String {
+        let lower = self.lower.map(|x| x.to_string()).unwrap_or_default();
+        // Keep the past-last Int32 endpoint expressible in source syntax.
+        let upper = match self.upper {
+            Some(x) if x == i64::from(i32::MAX) + 1 => format!("={}", i32::MAX),
+            Some(x) => x.to_string(),
+            None => String::new(),
+        };
+        let periodic = if self.form == AxisKind::Periodic {
+            ".."
+        } else {
+            ""
+        };
+        format!("{periodic}{lower}..{upper}")
+    }
+
+    /// An Array domain written as a document would write it.
+    pub fn domain_notation(axes: &[RangeValue]) -> String {
+        let axes: Vec<_> = axes.iter().map(RangeValue::notation).collect();
+        format!("[{}]", axes.join(", "))
+    }
+}
+
+impl Content {
+    /// The value written as a document would write it. An Array is its
+    /// domain, then one line per site in row-major order.
+    pub fn notation(&self) -> String {
+        match self {
+            Content::Absent => "absent".into(),
+            Content::Present(value) => format!("present({})", value.notation()),
+            Content::Variant { name, payload } => match payload {
+                Some(payload) => format!("{name}({})", payload.notation()),
+                None => name.clone(),
+            },
+            Content::Scalar(value) => value.notation(),
+            Content::String(value) => string_notation(value),
+            Content::Range(range) => range.notation(),
+            Content::Fiber { components, values } => product_notation(components, values),
+            Content::Tuple(members) => {
+                let members: Vec<_> = members.iter().map(Content::notation).collect();
+                format!("[{}]", members.join(", "))
+            }
+            Content::Struct(members) => {
+                let members: Vec<_> = members
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {}", value.notation()))
+                    .collect();
+                format!("{{{}}}", members.join(", "))
+            }
+            Content::ArraySummary(axes) => {
+                format!("domain {}", RangeValue::domain_notation(axes))
+            }
+            Content::Array {
+                domain,
+                components,
+                sites,
+            } => {
+                let mut result = format!("domain {}", RangeValue::domain_notation(domain));
+                for site in sites {
+                    result.push('\n');
+                    result.push_str(&Content::site_notation(components, site));
+                }
+                result
+            }
+            Content::Unreadable(_) => "<unavailable>".into(),
+        }
+    }
+
+    /// One Array site. A single component is written as a bare scalar.
+    pub fn site_notation(components: &[String], values: &[Datum]) -> String {
+        if let ([_], [value]) = (components, values) {
+            return value.notation();
+        }
+        product_notation(components, values)
+    }
+
+    /// What a session answers for a named value of the given kind:
+    /// `label: KIND = VALUE`, or `label: KIND  (domain DOMAIN)` where an
+    /// Array's elements were not read. A multiline label is shown as `result`.
+    pub fn statement(&self, label: &str, kind: &str) -> String {
+        let label = if label.contains(['\n', '\r']) {
+            "result"
+        } else {
+            label
+        };
+        match self {
+            Content::ArraySummary(_) => format!("{label}: {kind}  ({})", self.notation()),
+            _ => format!("{label}: {kind} = {}", self.notation()),
+        }
+    }
+}
+
+fn product_notation(components: &[String], values: &[Datum]) -> String {
+    let members: Vec<_> = components
+        .iter()
+        .zip(values)
+        .map(|(name, value)| format!("{name}: {}", value.notation()))
+        .collect();
+    format!("({})", members.join(", "))
+}
+
+fn string_notation(value: &str) -> String {
+    let mut text = String::with_capacity(value.len() + 2);
+    text.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\r' => text.push_str("\\r"),
+            '\t' => text.push_str("\\t"),
+            '\x08' => text.push_str("\\b"),
+            '\x0c' => text.push_str("\\f"),
+            '\0'..='\x1f' => text.push_str(&format!("\\u{:04x}", c as u32)),
+            c => text.push(c),
+        }
+    }
+    text.push('"');
+    text
+}
+
 impl Layouts {
     /// Return the layout's reference, adding a definition only if none
     /// exists.
