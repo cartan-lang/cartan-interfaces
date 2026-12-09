@@ -1167,6 +1167,23 @@ impl ShapeValue {
     }
 }
 
+impl backend::LaunchDimensions {
+    /// Whether the dimensions fit the device's axis limits and the kernel's
+    /// thread limit, without overflow or a zero physical axis.
+    pub fn fits(&self, grid: [u32; 3], block: [u32; 3], threads: u32) -> bool {
+        (0..3).all(|i| {
+            self.grid[i] > 0
+                && self.grid[i] <= grid[i]
+                && self.block[i] > 0
+                && self.block[i] <= block[i]
+        }) && self
+            .block
+            .iter()
+            .try_fold(1u64, |n, &b| n.checked_mul(u64::from(b)))
+            .is_some_and(|n| n <= u64::from(threads))
+    }
+}
+
 impl Checked {
     pub fn unit(&self) -> &Unit {
         &self.unit

@@ -1469,10 +1469,20 @@ pub enum Code {
     /// last axis, y the preceding axis, and z spans the remaining axes in
     /// row-major order. Each site executes exactly once. Different sites
     /// write disjoint bytes. Unused block and grid dimensions are one.
-    /// Any legal positive physical dimensions on the active axes must cover
+    /// With ordinary submission geometry, any legal positive physical dimensions
+    /// on the active axes must cover
     /// the assigned sites, including a grid smaller than the extent and
     /// padding outside it. Domain origins are signed 64-bit values. Extents
     /// and site offsets are unsigned 64-bit values.
+    ///
+    /// A physical specialization may instead use [`backend::Command::Launch`]
+    /// with explicit dimensions. Its threads may cooperate within a block and
+    /// map to logical sites themselves. The supplied dimensions must satisfy
+    /// the kernel's cooperative requirements, cover its output exactly once,
+    /// and respect every declared region, read and write. Blocks cannot depend
+    /// on each other's execution order. Static shared storage is part of the
+    /// compiled kernel; no dynamic shared storage is passed. A stage with no
+    /// extent still runs with exactly one thread.
     ///
     /// The frame, every bound arena, input, output and scratch regions, and
     /// the prepared module remain valid through completion of every
@@ -2363,6 +2373,10 @@ pub mod backend {
             frame: &'a [u64],
             extent: Option<&'a ShapeValue>,
             keep: bool,
+            /// CUDA physical specialization, or `None` for the ordinary
+            /// geometry. Refuse before issue if the backend cannot provide it
+            /// or it exceeds device or kernel limits; never silently reshape.
+            dimensions: Option<LaunchDimensions>,
         },
         /// Copy exactly `bytes` between resident regions without a host wait
         /// for the transfer. Each range must fit its usable arena; overlapping
@@ -2373,6 +2387,14 @@ pub mod backend {
             destination: Region<Memory>,
             bytes: u64,
         },
+    }
+
+    /// Exact CUDA grid and block dimensions for a physical specialization.
+    /// Each axis is positive, including unused axes, whose count is one.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct LaunchDimensions {
+        pub grid: [u32; 3],
+        pub block: [u32; 3],
     }
 
     /// The entry points a unit's code exports, numbered as a backend numbers

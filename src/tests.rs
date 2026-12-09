@@ -3120,6 +3120,23 @@ mod backend {
     use crate::{Checked, Code, Memory, Region, ShapeValue, Target};
     use std::time::Duration;
 
+    #[test]
+    fn physical_dimensions_respect_axis_and_kernel_limits() {
+        let limits = ([65535; 3], [1024, 1024, 64], 512);
+        let fits =
+            |grid, block| LaunchDimensions { grid, block }.fits(limits.0, limits.1, limits.2);
+        assert!(fits([65535, 2, 1], [32, 16, 1]));
+        assert!(!fits([0, 2, 1], [32, 16, 1]));
+        assert!(!fits([65536, 2, 1], [32, 16, 1]));
+        assert!(!fits([1; 3], [1, 1, 65]));
+        assert!(!fits([1; 3], [32, 17, 1]));
+        assert!(!LaunchDimensions {
+            grid: [1; 3],
+            block: [u32::MAX; 3]
+        }
+        .fits([u32::MAX; 3], [u32::MAX; 3], u32::MAX));
+    }
+
     /// Fast entries follow every stage's own; a stage launches its fast
     /// entry for exactly the frames that pass its tests, frame by frame.
     #[test]
@@ -3280,12 +3297,20 @@ mod backend {
                     frame,
                     extent,
                     keep,
+                    dimensions,
                 } => {
                     assert_eq!(
                         (prepared, entry, frame, keep),
                         (Prepared(7), 2, &[8, 16][..], true)
                     );
                     assert_eq!(extent, Some(&ShapeValue::Length(3)));
+                    assert_eq!(
+                        dimensions,
+                        Some(LaunchDimensions {
+                            grid: [2, 3, 1],
+                            block: [32, 4, 1]
+                        })
+                    );
                     assert!(after.is_empty());
                 }
                 Command::Copy {
@@ -3467,6 +3492,10 @@ mod backend {
             frame: &[8, 16],
             extent: Some(&ShapeValue::Length(3)),
             keep: true,
+            dimensions: Some(LaunchDimensions {
+                grid: [2, 3, 1],
+                block: [32, 4, 1],
+            }),
         };
         let copy = Command::Copy {
             source: Region {
