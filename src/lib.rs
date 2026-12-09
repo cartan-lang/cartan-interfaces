@@ -2325,7 +2325,7 @@ pub enum Stop {
 pub mod backend {
     //! The interface a target backend offers the runtime.
 
-    use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target};
+    use super::{Checked, Code, FastEntry, HostDefect, Memory, Region, ShapeValue, Target};
 
     /// An in-process native read binding. Its concrete platform type identifies
     /// the device, physical allocation and region; no raw pointer ABI is implied.
@@ -2339,10 +2339,36 @@ pub mod backend {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct Prepared(pub u32);
 
-    /// The ticket of a launch the backend accepted. Tickets are numbered in
+    /// The ticket of a kernel or copy the backend accepted. Tickets are numbered in
     /// submission order from 1, and a refused submission takes none.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Submitted(pub u64);
+
+    /// One physical operation with explicit predecessors, submitted through
+    /// [`Backend::submit_after`]. The caller retains its logical input and
+    /// output regions through settlement. The backend owns any frame,
+    /// dependency and transfer storage it needs until then.
+    #[derive(Clone, Copy, Debug)]
+    pub enum Command<'a> {
+        /// A stage on the memory bound when its code was prepared. The entry,
+        /// frame, extent and kept-frame rules are those of [`Backend::submit`].
+        Launch {
+            prepared: Prepared,
+            entry: usize,
+            frame: &'a [u64],
+            extent: Option<&'a ShapeValue>,
+            keep: bool,
+        },
+        /// Copy exactly `bytes` between resident regions without a host wait
+        /// for the transfer. Each range must fit its usable arena; overlapping
+        /// ranges of the same actual backing are refused. A zero-length copy
+        /// accepts a ticket but issues nothing. Copies have no kept frame.
+        Copy {
+            source: Region<Memory>,
+            destination: Region<Memory>,
+            bytes: u64,
+        },
+    }
 
     /// The entry points a unit's code exports, numbered as a backend numbers
     /// its kernels: each stage's own entry in stage order, then each stage's
@@ -2378,6 +2404,12 @@ pub mod backend {
             extent: Option<&'a ShapeValue>,
             keep: bool,
         },
+        /// Prices the command, its dependency storage and all settlement,
+        /// including transfer staging retained on failure, as for `Submit`.
+        SubmitAfter {
+            command: Command<'a>,
+            after: &'a [Submitted],
+        },
         Read {
             memory: Memory,
             offset: u64,
@@ -2390,16 +2422,16 @@ pub mod backend {
         },
     }
 
-    /// The launches a device fault covers.
+    /// The accepted operations a device fault covers, including copies.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum FaultScope<'a> {
-        /// The one launch that failed.
+        /// The one operation that failed.
         Ticket(Submitted),
         /// A batch that failed as one: its exact membership, a nonempty set
         /// of distinct accepted tickets of one settlement group, lent for the
         /// call of the sink. Its order means nothing, so that the backend can
         /// lend the membership it holds without sorting it, and a canonical
-        /// rendering may sort it. It need not be contiguous: a launch between
+        /// rendering may sort it. It need not be contiguous: an operation between
         /// two members that is not itself a member is outside it. The failure
         /// belongs to the batch, and names no culprit within it.
         Batch(&'a [Submitted]),
@@ -2409,31 +2441,33 @@ pub mod backend {
     }
 
     /// What a backend reports to the sink of [`Backend::submit`],
+    /// [`Backend::submit_after`],
     /// [`Backend::wait`] or [`Backend::finish`].
     ///
     /// Any of them may report [`DeviceEvent::Issued`] or
-    /// [`DeviceEvent::Unconfirmed`] for launches it hands to the device: a
-    /// submission for its own launch and for those accepted earlier, even
+    /// [`DeviceEvent::Unconfirmed`] for operations it hands to the device: a
+    /// submission for its own operation and for those accepted earlier, even
     /// when it then refuses its own. Only settlement reports a fault: once,
     /// from the first wait or finish that has the evidence and whose settled
-    /// launches intersect the fault's scope, or, for a fault of the whole
+    /// operations intersect the fault's scope, or, for a fault of the whole
     /// backend, from the next settlement. Finding a fault sooner never brings
     /// its report forward.
     ///
-    /// An accepted launch with neither [`DeviceEvent::Issued`] nor
+    /// An accepted operation with neither [`DeviceEvent::Issued`] nor
     /// [`DeviceEvent::Unconfirmed`] by the time it is settled issued nothing.
-    /// A launch over an empty extent issues nothing, and one of a stage with
-    /// no extent issues once.
+    /// A launch over an empty extent or a zero-length copy issues nothing,
+    /// and one of a stage with no extent issues once. A copy uses its own
+    /// ticket: reporting it issued records a transfer, not a kernel launch.
     #[derive(Debug)]
     pub enum DeviceEvent<'a> {
-        /// The launch was issued: the backend entered a synchronous call of
+        /// The operation was issued: the backend entered a synchronous call of
         /// its code, or completed handing it to the device's queue. Reported
-        /// at that point, once for each launch, in the order of issue.
+        /// at that point, once for each operation, in the order of issue.
         Issued(Submitted),
-        /// The driver cannot tell whether the device accepted the launch.
+        /// The driver cannot tell whether the device accepted the operation.
         /// Reserved for that genuine ambiguity, it confirms no issue.
         Unconfirmed(Submitted),
-        /// A failure of the launches in `scope`, reported once.
+        /// A failure of the operations in `scope`, reported once.
         Fault { scope: FaultScope<'a>, fault: Fault },
     }
 
@@ -2442,7 +2476,7 @@ pub mod backend {
     /// publishes nothing.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SettlementFailure {
-        /// A failure covers launches the call settled, and every launch it
+        /// A failure covers operations the call settled, and every operation it
         /// had to drain was drained.
         Failed,
         /// Draining could not be established. What is affected is isolated
@@ -2453,9 +2487,12 @@ pub mod backend {
 
     /// Runs code for one target in memories that the runtime sub-allocates.
     ///
-    /// The backend runs launches in submission order, so each sees the storage
-    /// contents that order gives it, including through a range handed out again
-    /// after its holders drop.
+    /// Ordinary [`Backend::submit`] calls run in submission order. Each is
+    /// also a barrier for explicit commands: it follows every earlier accepted
+    /// operation, and every later operation follows it. Commands submitted
+    /// through [`Backend::submit_after`] otherwise have only their stated
+    /// dependencies and may overlap on different devices. The caller orders
+    /// conflicting accesses, including reuse of a region after its holders drop.
     ///
     /// The backend owns submitted frames and extents and keeps their memory and
     /// prepared code usable until retirement. Backend-owned scratch such as frame
@@ -2479,7 +2516,7 @@ pub mod backend {
     /// Submitting, waiting and finishing may each hand work to the device,
     /// and each takes `events`, a synchronous sink that the backend calls
     /// once for each [`DeviceEvent`] and never reenters. Each reports there
-    /// every issue it makes, and settlement every fault. The launches
+    /// every issue it makes, and settlement every fault. The operations
     /// accepted since the last [`Backend::finish`] form the current group.
     pub trait Backend {
         fn target(&self) -> Target;
@@ -2562,6 +2599,26 @@ pub mod backend {
         /// behind is either removed or counted there.
         fn prepare(&mut self, unit: &Checked, code: Code) -> Result<Prepared, CodeRefusal>;
 
+        /// Prepare CUDA code with its unit-local `Memory::Device(0)` bound to
+        /// `memory`, one actual device arena this backend provides. Every slot
+        /// still names Device(0) in the unit and uses the ordinary CUDA ABI;
+        /// its frame offsets address the bound arena. The binding is immutable
+        /// and part of the prepared code's identity. Preparation allocates no
+        /// run storage and requires quiescence, as for [`Backend::prepare`].
+        /// A backend unable to provide that binding refuses before preparation.
+        fn prepare_on(
+            &mut self,
+            memory: Memory,
+            unit: &Checked,
+            code: Code,
+        ) -> Result<Prepared, CodeRefusal> {
+            if self.target() == Target::Cuda && memory == Memory::Device(0) {
+                self.prepare(unit, code)
+            } else {
+                Err(CodeRefusal::Memory { memory })
+            }
+        }
+
         /// Release a unit's prepared code: the runtime never submits it again.
         /// Nothing is in flight. The backend frees what it can in place and
         /// defers the rest to [`Backend::compact`], without allocating run
@@ -2611,7 +2668,33 @@ pub mod backend {
             events: &mut dyn FnMut(DeviceEvent<'_>),
         ) -> Result<Submitted, Fault>;
 
-        /// Settle every launch accepted through `ticket`, draining each even
+        /// Accept a kernel or copy after the named predecessor tickets. Each
+        /// predecessor must be an earlier accepted ticket in this backend's
+        /// current settlement group; duplicate predecessors are harmless.
+        /// The last ordinary submission is an implicit predecessor. An empty
+        /// list adds no other ordering. Invalid dependencies, unusable regions
+        /// or unsupported commands refuse before dispatching their own work.
+        ///
+        /// Dependencies are device-side completion dependencies, not host waits.
+        /// A failed predecessor cannot give a successful dependent result;
+        /// already accepted work still drains or is quarantined. The accepted
+        /// versus refused distinction, ticket numbering, events and settlement
+        /// are the same as for [`Backend::submit`]. Wait still settles every
+        /// earlier accepted operation through its ticket; finish settles all.
+        fn submit_after(
+            &mut self,
+            _command: Command<'_>,
+            _after: &[Submitted],
+            _events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<Submitted, Fault> {
+            Err(Fault {
+                operation: Operation::Submit,
+                detail: "dependency-bearing submissions are unavailable".into(),
+                cause: Cause::Device,
+            })
+        }
+
+        /// Settle every operation accepted through `ticket`, draining each even
         /// after a fault. With `kept`, copy the frame `ticket` kept into it;
         /// with `None`, copy nothing. A kept frame stays until
         /// [`Backend::finish`], so a launch may be waited for again. A
@@ -2630,7 +2713,7 @@ pub mod backend {
             events: &mut dyn FnMut(DeviceEvent<'_>),
         ) -> Result<(), SettlementFailure>;
 
-        /// Settle every launch of the current group, draining each even after
+        /// Settle every operation of the current group, draining each even after
         /// a fault, and report every fault still pending; then close the group
         /// and drop every kept frame. It fails if a failure covers any launch
         /// of the group.
@@ -2737,7 +2820,7 @@ pub mod backend {
         EntrySignature { entry: String },
         /// The engine could not instantiate the module.
         Instantiation { detail: String },
-        /// A slot names a memory the backend does not provide.
+        /// A slot or requested code binding names a memory the backend cannot provide.
         Memory { memory: Memory },
         /// A stage's frame is larger than the backend can pass.
         Frame { entry: String, words: u32 },
@@ -2748,6 +2831,13 @@ pub mod backend {
     pub enum Operation {
         Prepare,
         Release,
+        /// A dependency-bearing submission the backend cannot accept.
+        Submit,
+        /// A resident transfer, independently of any kernel launch.
+        Copy {
+            source: Memory,
+            destination: Memory,
+        },
         Stage(String),
         /// The device reported a failure for the group without identifying a stage.
         Stages(Vec<String>),

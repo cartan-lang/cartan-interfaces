@@ -2,7 +2,7 @@
 //! validation.
 
 use super::backend::{
-    Backend, Cause, CodeRefusal, DeviceEvent, Entries, Fault, Prepared, RunOperation,
+    Backend, Cause, CodeRefusal, Command, DeviceEvent, Entries, Fault, Prepared, RunOperation,
     SettlementFailure, Submitted,
 };
 use super::*;
@@ -2793,6 +2793,15 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).prepare(unit, code)
     }
 
+    fn prepare_on(
+        &mut self,
+        memory: Memory,
+        unit: &Checked,
+        code: Code,
+    ) -> Result<Prepared, CodeRefusal> {
+        (**self).prepare_on(memory, unit, code)
+    }
+
     fn release(&mut self, prepared: Prepared) {
         (**self).release(prepared)
     }
@@ -2815,6 +2824,15 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         events: &mut dyn FnMut(DeviceEvent<'_>),
     ) -> Result<Submitted, Fault> {
         (**self).submit(prepared, entry, frame, extent, keep, events)
+    }
+
+    fn submit_after(
+        &mut self,
+        command: Command<'_>,
+        after: &[Submitted],
+        events: &mut dyn FnMut(DeviceEvent<'_>),
+    ) -> Result<Submitted, Fault> {
+        (**self).submit_after(command, after, events)
     }
 
     fn wait(

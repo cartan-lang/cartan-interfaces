@@ -3184,6 +3184,17 @@ mod backend {
             Err(CodeRefusal::MemoryGrowth)
         }
 
+        fn prepare_on(
+            &mut self,
+            memory: Memory,
+            _: &Checked,
+            code: Code,
+        ) -> Result<Prepared, CodeRefusal> {
+            assert_eq!(memory, Memory::Device(1));
+            assert!(matches!(code, Code::Cuda(source) if source == "site"));
+            Ok(Prepared(7))
+        }
+
         fn release(&mut self, _: Prepared) {}
 
         fn code_held(&self) -> usize {
@@ -3203,6 +3214,49 @@ mod backend {
             _: bool,
             events: &mut dyn FnMut(DeviceEvent<'_>),
         ) -> Result<Submitted, Fault> {
+            self.accepted += 1;
+            events(DeviceEvent::Issued(Submitted(self.accepted)));
+            Ok(Submitted(self.accepted))
+        }
+
+        fn submit_after(
+            &mut self,
+            command: Command<'_>,
+            after: &[Submitted],
+            events: &mut dyn FnMut(DeviceEvent<'_>),
+        ) -> Result<Submitted, Fault> {
+            if after.iter().any(|t| t.0 == 0 || t.0 > self.accepted) {
+                return Err(fault(Operation::Submit));
+            }
+            match command {
+                Command::Launch {
+                    prepared,
+                    entry,
+                    frame,
+                    extent,
+                    keep,
+                } => {
+                    assert_eq!(
+                        (prepared, entry, frame, keep),
+                        (Prepared(7), 2, &[8, 16][..], true)
+                    );
+                    assert_eq!(extent, Some(&ShapeValue::Length(3)));
+                    assert!(after.is_empty());
+                }
+                Command::Copy {
+                    source,
+                    destination,
+                    bytes,
+                } => {
+                    assert_eq!((source.base, source.offset), (Memory::Device(0), 8));
+                    assert_eq!(
+                        (destination.base, destination.offset),
+                        (Memory::Device(1), 16)
+                    );
+                    assert_eq!(bytes, 4);
+                    assert_eq!(after, &[Submitted(1)]);
+                }
+            }
             self.accepted += 1;
             events(DeviceEvent::Issued(Submitted(self.accepted)));
             Ok(Submitted(self.accepted))
@@ -3278,6 +3332,9 @@ mod backend {
                 (RunOperation::Submit { frame, keep, .. }, Memory::Host) => {
                     Ok(Some(8 * frame.len() as u64 * u64::from(keep)))
                 }
+                (RunOperation::SubmitAfter { after, .. }, Memory::Host) => {
+                    Ok(Some(16 + after.len() as u64 * 8))
+                }
                 (RunOperation::Compact { .. }, _) => Err(fault(Operation::Compact(memory))),
                 _ => Ok(Some(0)),
             }
@@ -3346,6 +3403,64 @@ mod backend {
         }
         answers(&mut Probe::new());
         answers(&mut (Box::new(Probe::new()) as Box<dyn Backend>));
+    }
+
+    #[test]
+    fn a_boxed_device_forwards_targeted_commands_and_their_price() {
+        let mut device: Box<dyn Backend> = Box::new(Probe::new());
+        let unit = crate::Unit::default().check().unwrap();
+        let prepared = device
+            .prepare_on(Memory::Device(1), &unit, Code::Cuda("site".into()))
+            .unwrap();
+        let launch = Command::Launch {
+            prepared,
+            entry: 2,
+            frame: &[8, 16],
+            extent: Some(&ShapeValue::Length(3)),
+            keep: true,
+        };
+        let copy = Command::Copy {
+            source: Region {
+                base: Memory::Device(0),
+                offset: 8,
+            },
+            destination: Region {
+                base: Memory::Device(1),
+                offset: 16,
+            },
+            bytes: 4,
+        };
+        let mut seen = Vec::new();
+        let mut sink = |event: DeviceEvent<'_>| {
+            let DeviceEvent::Issued(ticket) = event else {
+                panic!("expected issue")
+            };
+            seen.push(ticket);
+        };
+        assert_eq!(
+            device.submit_after(launch, &[], &mut sink),
+            Ok(Submitted(1))
+        );
+        let after = [Submitted(1)];
+        assert_eq!(
+            device.peak_additional_run_bytes(
+                RunOperation::SubmitAfter {
+                    command: copy,
+                    after: &after
+                },
+                Memory::Host
+            ),
+            Ok(Some(24))
+        );
+        assert_eq!(
+            device.submit_after(copy, &after, &mut sink),
+            Ok(Submitted(2))
+        );
+        assert_eq!(
+            device.submit_after(copy, &[Submitted(9)], &mut sink),
+            Err(fault(Operation::Submit))
+        );
+        assert_eq!(seen, [Submitted(1), Submitted(2)]);
     }
 
     /// The sink takes, through a box, a batch that the device builds inside
