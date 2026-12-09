@@ -1172,6 +1172,35 @@ impl Checked {
         &self.unit
     }
 
+    /// Number of arena parameters in the [`Code::Cuda`] convention. Refuses
+    /// non-device storage and writable storage on a peer device. Aliases are
+    /// already checked to preserve their input's storage and immutability.
+    pub fn cuda_memories(&self) -> Result<usize, backend::CodeRefusal> {
+        let mut count = 1;
+        for storage in &self.unit.storage {
+            let (need, input) = match storage {
+                Storage::Input(need) => (need, true),
+                Storage::Output(need) | Storage::Scratch(need) => (need, false),
+                Storage::Alias(_) => continue,
+            };
+            let refused = || backend::CodeRefusal::Memory {
+                memory: need.memory,
+            };
+            let Memory::Device(index) = need.memory else {
+                return Err(refused());
+            };
+            if index != 0 && !input {
+                return Err(refused());
+            }
+            let end = usize::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(1))
+                .ok_or_else(refused)?;
+            count = count.max(end);
+        }
+        Ok(count)
+    }
+
     /// Shape dependencies governing the result portion stored in a slot.
     /// Array domains govern their planes; Optional presence governs its
     /// contents. Writers must consume all these dependencies. Returns an
@@ -2795,11 +2824,11 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
 
     fn prepare_on(
         &mut self,
-        memory: Memory,
+        memories: &[Memory],
         unit: &Checked,
         code: Code,
     ) -> Result<Prepared, CodeRefusal> {
-        (**self).prepare_on(memory, unit, code)
+        (**self).prepare_on(memories, unit, code)
     }
 
     fn release(&mut self, prepared: Prepared) {

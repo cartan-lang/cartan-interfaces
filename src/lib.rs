@@ -1435,16 +1435,22 @@ pub enum Code {
     Metal(String),
     /// CUDA C++ source, in an initial profile. Each stage exports one
     /// C-linkage kernel under its exact entry name within the prepared unit,
-    /// and so does its fast entry. A kernel returns void and takes two
-    /// parameters in order: its [`Frame`] of little-endian 64-bit words, then
-    /// a 64-bit device pointer to the byte arena for the unit-local memory
-    /// `Memory::Device(0)`. Where [`Stage::cuda_frame_by_value`] holds,
+    /// and so does its fast entry. A kernel returns void and takes its
+    /// [`Frame`] of little-endian 64-bit words, followed by one 64-bit device
+    /// pointer for each unit-local arena `Memory::Device(k)`, in increasing
+    /// `k` order. [`Checked::cuda_memories`] gives the number of pointers:
+    /// at least one, through the greatest device index in the storage table,
+    /// including any unused indices. All entries have that same arena list.
+    /// [`backend::Backend::prepare_on`] binds these names to actual memories;
+    /// Device(0) is the executing device. Only input storage may name another
+    /// device. Peer arenas are read-only; outputs and scratch use Device(0).
+    /// Where [`Stage::cuda_frame_by_value`] holds,
     /// its kernels take the frame by value: a structure of exactly the
     /// frame's words, or of one zero word for an empty frame, as the
     /// launch's own parameter. Otherwise they take a 64-bit device pointer
     /// to a launch-private, writable, eight-byte-aligned copy of it. Every
-    /// storage slot belongs to the arena's memory. Region words are unsigned
-    /// byte offsets from the arena base to the assigned region. A live
+    /// storage slot belongs to its declared arena. Region words are unsigned
+    /// byte offsets from that arena's base to the assigned region. A live
     /// region may start at zero. Shape values establish which slots apply,
     /// and code may only access applicable regions.
     ///
@@ -1468,7 +1474,7 @@ pub enum Code {
     /// padding outside it. Domain origins are signed 64-bit values. Extents
     /// and site offsets are unsigned 64-bit values.
     ///
-    /// The frame, its arena backing, input, output and scratch regions, and
+    /// The frame, every bound arena, input, output and scratch regions, and
     /// the prepared module remain valid through completion of every
     /// submitted use. Rejecting a candidate or requesting cancellation does
     /// not retire its in-flight uses.
@@ -1491,7 +1497,6 @@ pub enum Code {
     /// that unit runs. Nothing is narrowed, and no other target is
     /// substituted.
     ///
-    /// Gap: bindings for regions outside the single arena.
     Cuda(String),
 }
 
@@ -2599,23 +2604,36 @@ pub mod backend {
         /// behind is either removed or counted there.
         fn prepare(&mut self, unit: &Checked, code: Code) -> Result<Prepared, CodeRefusal>;
 
-        /// Prepare CUDA code with its unit-local `Memory::Device(0)` bound to
-        /// `memory`, one actual device arena this backend provides. Every slot
-        /// still names Device(0) in the unit and uses the ordinary CUDA ABI;
-        /// its frame offsets address the bound arena. The binding is immutable
-        /// and part of the prepared code's identity. Preparation allocates no
-        /// run storage and requires quiescence, as for [`Backend::prepare`].
-        /// A backend unable to provide that binding refuses before preparation.
+        /// Prepare CUDA code with unit-local Device(k) bound to `memories[k]`,
+        /// an actual device arena this backend provides. The slice has exactly
+        /// [`Checked::cuda_memories`] entries; its first selects the executing
+        /// device. Repeated actual memories are allowed; the caller must still
+        /// respect input immutability and region aliasing. Every peer binding
+        /// must support direct reads from the executing device without host
+        /// staging. Unsupported, missing or foreign bindings refuse before work.
+        ///
+        /// The mapping is immutable and part of prepared identity. Arena bases
+        /// are resolved at submission, so quiescent growth preserves offsets
+        /// without leaving stale physical pointers. All accessed arenas remain
+        /// valid through settlement. Parameter storage is included in submission
+        /// pricing. Preparation allocates no run storage and requires quiescence,
+        /// as for [`Backend::prepare`]. Ordinary `prepare` uses the one-arena
+        /// binding `[Memory::Device(0)]`.
         fn prepare_on(
             &mut self,
-            memory: Memory,
+            memories: &[Memory],
             unit: &Checked,
             code: Code,
         ) -> Result<Prepared, CodeRefusal> {
-            if self.target() == Target::Cuda && memory == Memory::Device(0) {
+            if self.target() == Target::Cuda
+                && unit.cuda_memories()? == 1
+                && memories == [Memory::Device(0)]
+            {
                 self.prepare(unit, code)
             } else {
-                Err(CodeRefusal::Memory { memory })
+                Err(CodeRefusal::Memory {
+                    memory: memories.first().copied().unwrap_or(Memory::Device(0)),
+                })
             }
         }
 

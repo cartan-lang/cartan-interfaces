@@ -1722,6 +1722,48 @@ mod unit {
     }
 
     #[test]
+    fn cuda_arena_parameters_preserve_local_writes_and_read_only_peers() {
+        let slot = |memory| Need {
+            memory,
+            ..need(8, vec![])
+        };
+        let checked = |storage| {
+            Unit {
+                storage,
+                ..Unit::default()
+            }
+            .check()
+            .unwrap()
+        };
+        assert_eq!(checked(vec![]).cuda_memories(), Ok(1));
+        let peer = slot(Memory::Device(2));
+        let local = slot(Memory::Device(0));
+        assert_eq!(
+            checked(vec![
+                Storage::Input(peer.clone()),
+                Storage::Alias(Slot(0)),
+                Storage::Scratch(local),
+            ])
+            .cuda_memories(),
+            Ok(3)
+        );
+        for storage in [Storage::Output(peer.clone()), Storage::Scratch(peer)] {
+            assert_eq!(
+                checked(vec![storage]).cuda_memories(),
+                Err(backend::CodeRefusal::Memory {
+                    memory: Memory::Device(2)
+                })
+            );
+        }
+        for memory in [Memory::Host, Memory::Linear] {
+            assert_eq!(
+                checked(vec![Storage::Input(slot(memory))]).cuda_memories(),
+                Err(backend::CodeRefusal::Memory { memory })
+            );
+        }
+    }
+
+    #[test]
     fn cuda_kernels_take_frames_by_value_where_their_stage_cannot_write_them() {
         let frame = |words| Frame {
             slots: Vec::new(),
@@ -3186,11 +3228,14 @@ mod backend {
 
         fn prepare_on(
             &mut self,
-            memory: Memory,
+            memories: &[Memory],
             _: &Checked,
             code: Code,
         ) -> Result<Prepared, CodeRefusal> {
-            assert_eq!(memory, Memory::Device(1));
+            assert_eq!(
+                memories,
+                [Memory::Device(1), Memory::Device(0), Memory::Device(1)]
+            );
             assert!(matches!(code, Code::Cuda(source) if source == "site"));
             Ok(Prepared(7))
         }
@@ -3410,7 +3455,11 @@ mod backend {
         let mut device: Box<dyn Backend> = Box::new(Probe::new());
         let unit = crate::Unit::default().check().unwrap();
         let prepared = device
-            .prepare_on(Memory::Device(1), &unit, Code::Cuda("site".into()))
+            .prepare_on(
+                &[Memory::Device(1), Memory::Device(0), Memory::Device(1)],
+                &unit,
+                Code::Cuda("site".into()),
+            )
             .unwrap();
         let launch = Command::Launch {
             prepared,
