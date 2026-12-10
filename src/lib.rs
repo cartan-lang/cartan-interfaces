@@ -2953,11 +2953,7 @@ pub mod execution {
 
     use crate as c;
     use crate::backend::Backend;
-    use std::{
-        io,
-        num::{NonZeroU64, NonZeroUsize},
-        time::Duration,
-    };
+    use std::{io, num::NonZeroU64, time::Duration};
 
     /// Version 1 of the explicitly requested cooperative Metal tile schedule.
     /// Width and height count sites along the innermost and next axes.
@@ -3507,9 +3503,8 @@ pub mod execution {
         /// the entry's metadata. The engine asks `graph` for each artifact
         /// once while it stays cached, by the provider's scope and emission
         /// options, the target and the roots, as [`Provider`] states; a
-        /// procedure owns the code prepared for it. Its work runs on at most
-        /// `worker_cap` workers. A forced pin that does not apply refuses the
-        /// demand, and no work is issued.
+        /// procedure owns the code prepared for it. A forced pin that does
+        /// not apply refuses the demand, and no work is issued.
         ///
         /// This is the only call that asks the provider: [`Engine::execute`]
         /// and [`Engine::resume`] run what it prepared. Admission checks each
@@ -3537,7 +3532,6 @@ pub mod execution {
             entry: &Snapshot<Self::Value, Self::Fresh>,
             account: &Self::Account,
             forced: Option<&Self::Pin>,
-            worker_cap: NonZeroUsize,
         ) -> Result<Self::Plan, PrepareError>;
 
         /// Grant the storage the work needs beyond what is already charged,
