@@ -1722,48 +1722,6 @@ mod unit {
     }
 
     #[test]
-    fn cuda_arena_parameters_preserve_local_writes_and_read_only_peers() {
-        let slot = |memory| Need {
-            memory,
-            ..need(8, vec![])
-        };
-        let checked = |storage| {
-            Unit {
-                storage,
-                ..Unit::default()
-            }
-            .check()
-            .unwrap()
-        };
-        assert_eq!(checked(vec![]).cuda_memories(), Ok(1));
-        let peer = slot(Memory::Device(2));
-        let local = slot(Memory::Device(0));
-        assert_eq!(
-            checked(vec![
-                Storage::Input(peer.clone()),
-                Storage::Alias(Slot(0)),
-                Storage::Scratch(local),
-            ])
-            .cuda_memories(),
-            Ok(3)
-        );
-        for storage in [Storage::Output(peer.clone()), Storage::Scratch(peer)] {
-            assert_eq!(
-                checked(vec![storage]).cuda_memories(),
-                Err(backend::CodeRefusal::Memory {
-                    memory: Memory::Device(2)
-                })
-            );
-        }
-        for memory in [Memory::Host, Memory::Linear] {
-            assert_eq!(
-                checked(vec![Storage::Input(slot(memory))]).cuda_memories(),
-                Err(backend::CodeRefusal::Memory { memory })
-            );
-        }
-    }
-
-    #[test]
     fn cuda_kernels_take_frames_by_value_where_their_stage_cannot_write_them() {
         let frame = |words| Frame {
             slots: Vec::new(),
@@ -3120,23 +3078,6 @@ mod backend {
     use crate::{Checked, Code, Memory, Region, ShapeValue, Target};
     use std::time::Duration;
 
-    #[test]
-    fn physical_dimensions_respect_axis_and_kernel_limits() {
-        let limits = ([65535; 3], [1024, 1024, 64], 512);
-        let fits =
-            |grid, block| LaunchDimensions { grid, block }.fits(limits.0, limits.1, limits.2);
-        assert!(fits([65535, 2, 1], [32, 16, 1]));
-        assert!(!fits([0, 2, 1], [32, 16, 1]));
-        assert!(!fits([65536, 2, 1], [32, 16, 1]));
-        assert!(!fits([1; 3], [1, 1, 65]));
-        assert!(!fits([1; 3], [32, 17, 1]));
-        assert!(!LaunchDimensions {
-            grid: [1; 3],
-            block: [u32::MAX; 3]
-        }
-        .fits([u32::MAX; 3], [u32::MAX; 3], u32::MAX));
-    }
-
     /// Fast entries follow every stage's own; a stage launches its fast
     /// entry for exactly the frames that pass its tests, frame by frame.
     #[test]
@@ -3243,20 +3184,6 @@ mod backend {
             Err(CodeRefusal::MemoryGrowth)
         }
 
-        fn prepare_on(
-            &mut self,
-            memories: &[Memory],
-            _: &Checked,
-            code: Code,
-        ) -> Result<Prepared, CodeRefusal> {
-            assert_eq!(
-                memories,
-                [Memory::Device(1), Memory::Device(0), Memory::Device(1)]
-            );
-            assert!(matches!(code, Code::Cuda(source) if source == "site"));
-            Ok(Prepared(7))
-        }
-
         fn release(&mut self, _: Prepared) {}
 
         fn code_held(&self) -> usize {
@@ -3276,57 +3203,6 @@ mod backend {
             _: bool,
             events: &mut dyn FnMut(DeviceEvent<'_>),
         ) -> Result<Submitted, Fault> {
-            self.accepted += 1;
-            events(DeviceEvent::Issued(Submitted(self.accepted)));
-            Ok(Submitted(self.accepted))
-        }
-
-        fn submit_after(
-            &mut self,
-            command: Command<'_>,
-            after: &[Submitted],
-            events: &mut dyn FnMut(DeviceEvent<'_>),
-        ) -> Result<Submitted, Fault> {
-            if after.iter().any(|t| t.0 == 0 || t.0 > self.accepted) {
-                return Err(fault(Operation::Submit));
-            }
-            match command {
-                Command::Launch {
-                    prepared,
-                    entry,
-                    frame,
-                    extent,
-                    keep,
-                    dimensions,
-                } => {
-                    assert_eq!(
-                        (prepared, entry, frame, keep),
-                        (Prepared(7), 2, &[8, 16][..], true)
-                    );
-                    assert_eq!(extent, Some(&ShapeValue::Length(3)));
-                    assert_eq!(
-                        dimensions,
-                        Some(LaunchDimensions {
-                            grid: [2, 3, 1],
-                            block: [32, 4, 1]
-                        })
-                    );
-                    assert!(after.is_empty());
-                }
-                Command::Copy {
-                    source,
-                    destination,
-                    bytes,
-                } => {
-                    assert_eq!((source.base, source.offset), (Memory::Device(0), 8));
-                    assert_eq!(
-                        (destination.base, destination.offset),
-                        (Memory::Device(1), 16)
-                    );
-                    assert_eq!(bytes, 4);
-                    assert_eq!(after, &[Submitted(1)]);
-                }
-            }
             self.accepted += 1;
             events(DeviceEvent::Issued(Submitted(self.accepted)));
             Ok(Submitted(self.accepted))
@@ -3402,9 +3278,6 @@ mod backend {
                 (RunOperation::Submit { frame, keep, .. }, Memory::Host) => {
                     Ok(Some(8 * frame.len() as u64 * u64::from(keep)))
                 }
-                (RunOperation::SubmitAfter { after, .. }, Memory::Host) => {
-                    Ok(Some(16 + after.len() as u64 * 8))
-                }
                 (RunOperation::Compact { .. }, _) => Err(fault(Operation::Compact(memory))),
                 _ => Ok(Some(0)),
             }
@@ -3473,72 +3346,6 @@ mod backend {
         }
         answers(&mut Probe::new());
         answers(&mut (Box::new(Probe::new()) as Box<dyn Backend>));
-    }
-
-    #[test]
-    fn a_boxed_device_forwards_targeted_commands_and_their_price() {
-        let mut device: Box<dyn Backend> = Box::new(Probe::new());
-        let unit = crate::Unit::default().check().unwrap();
-        let prepared = device
-            .prepare_on(
-                &[Memory::Device(1), Memory::Device(0), Memory::Device(1)],
-                &unit,
-                Code::Cuda("site".into()),
-            )
-            .unwrap();
-        let launch = Command::Launch {
-            prepared,
-            entry: 2,
-            frame: &[8, 16],
-            extent: Some(&ShapeValue::Length(3)),
-            keep: true,
-            dimensions: Some(LaunchDimensions {
-                grid: [2, 3, 1],
-                block: [32, 4, 1],
-            }),
-        };
-        let copy = Command::Copy {
-            source: Region {
-                base: Memory::Device(0),
-                offset: 8,
-            },
-            destination: Region {
-                base: Memory::Device(1),
-                offset: 16,
-            },
-            bytes: 4,
-        };
-        let mut seen = Vec::new();
-        let mut sink = |event: DeviceEvent<'_>| {
-            let DeviceEvent::Issued(ticket) = event else {
-                panic!("expected issue")
-            };
-            seen.push(ticket);
-        };
-        assert_eq!(
-            device.submit_after(launch, &[], &mut sink),
-            Ok(Submitted(1))
-        );
-        let after = [Submitted(1)];
-        assert_eq!(
-            device.peak_additional_run_bytes(
-                RunOperation::SubmitAfter {
-                    command: copy,
-                    after: &after
-                },
-                Memory::Host
-            ),
-            Ok(Some(24))
-        );
-        assert_eq!(
-            device.submit_after(copy, &after, &mut sink),
-            Ok(Submitted(2))
-        );
-        assert_eq!(
-            device.submit_after(copy, &[Submitted(9)], &mut sink),
-            Err(fault(Operation::Submit))
-        );
-        assert_eq!(seen, [Submitted(1), Submitted(2)]);
     }
 
     /// The sink takes, through a box, a batch that the device builds inside

@@ -2,7 +2,7 @@
 //! validation.
 
 use super::backend::{
-    Backend, Cause, CodeRefusal, Command, DeviceEvent, Entries, Fault, Prepared, RunOperation,
+    Backend, Cause, CodeRefusal, DeviceEvent, Entries, Fault, Prepared, RunOperation,
     SettlementFailure, Submitted,
 };
 use super::*;
@@ -1167,55 +1167,9 @@ impl ShapeValue {
     }
 }
 
-impl backend::LaunchDimensions {
-    /// Whether the dimensions fit the device's axis limits and the kernel's
-    /// thread limit, without overflow or a zero physical axis.
-    pub fn fits(&self, grid: [u32; 3], block: [u32; 3], threads: u32) -> bool {
-        (0..3).all(|i| {
-            self.grid[i] > 0
-                && self.grid[i] <= grid[i]
-                && self.block[i] > 0
-                && self.block[i] <= block[i]
-        }) && self
-            .block
-            .iter()
-            .try_fold(1u64, |n, &b| n.checked_mul(u64::from(b)))
-            .is_some_and(|n| n <= u64::from(threads))
-    }
-}
-
 impl Checked {
     pub fn unit(&self) -> &Unit {
         &self.unit
-    }
-
-    /// Number of arena parameters in the [`Code::Cuda`] convention. Refuses
-    /// non-device storage and writable storage on a peer device. Aliases are
-    /// already checked to preserve their input's storage and immutability.
-    pub fn cuda_memories(&self) -> Result<usize, backend::CodeRefusal> {
-        let mut count = 1;
-        for storage in &self.unit.storage {
-            let (need, input) = match storage {
-                Storage::Input(need) => (need, true),
-                Storage::Output(need) | Storage::Scratch(need) => (need, false),
-                Storage::Alias(_) => continue,
-            };
-            let refused = || backend::CodeRefusal::Memory {
-                memory: need.memory,
-            };
-            let Memory::Device(index) = need.memory else {
-                return Err(refused());
-            };
-            if index != 0 && !input {
-                return Err(refused());
-            }
-            let end = usize::try_from(index)
-                .ok()
-                .and_then(|index| index.checked_add(1))
-                .ok_or_else(refused)?;
-            count = count.max(end);
-        }
-        Ok(count)
     }
 
     /// Shape dependencies governing the result portion stored in a slot.
@@ -2839,15 +2793,6 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).prepare(unit, code)
     }
 
-    fn prepare_on(
-        &mut self,
-        memories: &[Memory],
-        unit: &Checked,
-        code: Code,
-    ) -> Result<Prepared, CodeRefusal> {
-        (**self).prepare_on(memories, unit, code)
-    }
-
     fn release(&mut self, prepared: Prepared) {
         (**self).release(prepared)
     }
@@ -2870,15 +2815,6 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         events: &mut dyn FnMut(DeviceEvent<'_>),
     ) -> Result<Submitted, Fault> {
         (**self).submit(prepared, entry, frame, extent, keep, events)
-    }
-
-    fn submit_after(
-        &mut self,
-        command: Command<'_>,
-        after: &[Submitted],
-        events: &mut dyn FnMut(DeviceEvent<'_>),
-    ) -> Result<Submitted, Fault> {
-        (**self).submit_after(command, after, events)
     }
 
     fn wait(
