@@ -2102,16 +2102,17 @@ pub trait Supplier {
     /// supplier, so a document that was refused can still be described.
     fn describe(diagnostic: &Self::Diagnostic) -> Report;
 
-    /// Preview a logical fusion plan without target emission, value demand,
+    /// Preview the logical fusion plan on `target` without emission, value demand,
     /// mutation of accepted choices, or access to runtime State contents.
     /// `None` means this supplier does not offer planning previews. A refusal
     /// leaves the supplier unchanged. Multiple demands describe one joint plan.
     fn fusion_plan(
         &self,
         demands: &[Demand],
+        target: Target,
         choice: &FusionChoice,
     ) -> Option<Result<FusionPlan, Self::Diagnostic>> {
-        let _ = (demands, choice);
+        let _ = (demands, target, choice);
         None
     }
 
@@ -2151,9 +2152,10 @@ pub trait Supplier {
 /// Which materialization choices a read-only planning preview should use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FusionChoice {
-    /// The supplier's choices currently in force for these demands.
+    /// The choices in force for these demands on the requested target, as in
+    /// the unit that [`Supplier::unit`] would supply.
     Current,
-    /// The supplier's default choices.
+    /// The supplier's default choices for the requested target.
     Default,
     /// Exact opaque candidate identities to materialize; empty means fully fused.
     Materialize(Vec<String>),
