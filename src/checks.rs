@@ -1313,6 +1313,27 @@ impl FrameValue {
     }
 }
 
+impl CoordinateSpan {
+    /// Whether the required axis can supply source coordinates on the bound
+    /// domain. An absent axis or a value of the wrong kind fails the test.
+    pub fn holds(&self, domain: &ShapeValue) -> bool {
+        let ShapeValue::Domain(axes) = domain else {
+            return false;
+        };
+        let Some(axis) = axes.get(self.axis) else {
+            return false;
+        };
+        axes.iter().any(|axis| axis.extent == 0)
+            || FrameTest::IntSpan {
+                origin: FrameValue::Constant(axis.origin as u64),
+                extent: FrameValue::Constant(axis.extent),
+                least: 0,
+                greatest: 0,
+            }
+            .holds(&[])
+    }
+}
+
 impl FrameTest {
     /// The words the test reads.
     fn words(&self) -> impl Iterator<Item = u32> {
@@ -1704,6 +1725,21 @@ impl Unit {
             for field in &stage.uses {
                 if !produced[place(field)?] {
                     return Err(late(*field));
+                }
+            }
+            for span in &stage.requires {
+                let rank = match &span.domain {
+                    ShapeEntry::Fixed(ShapeValue::Domain(axes)) => axes.len(),
+                    ShapeEntry::Runtime(field) if stage.uses.contains(field) => {
+                        let ShapeField::Domain { rank } = self.shape_fields[place(field)?] else {
+                            return Err(Defect::CoordinateSpan(index));
+                        };
+                        rank
+                    }
+                    _ => return Err(Defect::CoordinateSpan(index)),
+                };
+                if span.axis >= rank {
+                    return Err(Defect::CoordinateSpan(index));
                 }
             }
             // The runtime holds a stage's extent before it launches it.

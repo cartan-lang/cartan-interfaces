@@ -1039,6 +1039,10 @@ pub struct Stage {
     /// launch with no sites, as for a stage that only determines shape values.
     /// A shape value named here is also among `uses`.
     pub extent: Option<ShapeEntry>,
+    /// Source coordinates this stage can represent. Before launching either
+    /// entry, the runtime checks these against the bound domains. A failure
+    /// stops the operation with [`Stop::Launch`] before publishing results.
+    pub requires: Vec<CoordinateSpan>,
     /// A second entry point for this stage, which a runtime may launch in
     /// place of `entry` for a frame that passes all its tests.
     pub fast: Option<FastEntry>,
@@ -1048,7 +1052,7 @@ pub struct Stage {
 /// convention. Where every test holds of a launch's frame words, it computes
 /// the same values as the stage's own entry, typically without the general
 /// paths that entry keeps for rare frames. The stage's own entry remains
-/// correct for every frame.
+/// correct for every frame admitted by the stage's requirements.
 ///
 /// Its name is no stage's entry, and stages naming the same fast entry
 /// share their own entry: a name means one function in one role.
@@ -1063,6 +1067,16 @@ pub struct FastEntry {
 pub enum FrameValue {
     Word(u32),
     Constant(u64),
+}
+
+/// An axis whose site coordinate is represented by a source Int. On a
+/// nonempty domain every coordinate of this axis must fit a signed 32-bit
+/// integer. An empty domain has no site coordinates. A runtime domain is
+/// among the stage's consumed shape values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinateSpan {
+    pub domain: ShapeEntry,
+    pub axis: usize,
 }
 
 /// A condition on the words of one launch's frame. An origin is read as a
@@ -1529,6 +1543,9 @@ pub enum Defect {
     ExtentUnused(u32),
     /// The stage's frame cannot be indexed and counted in u32 words.
     FrameTooLarge(u32),
+    /// A required coordinate span names an absent axis or does not refer to
+    /// a fixed domain or a domain consumed by the stage.
+    CoordinateSpan(u32),
     /// A stage's fast entry is unnamed, is some stage's entry, is also the
     /// fast entry of a stage with another entry, or tests a word outside the
     /// stage's frame.
@@ -2294,6 +2311,8 @@ pub enum Stop {
     /// An input was missing or did not match the unit's declared port,
     /// including a Sum tag that is not a variant position.
     Binding(Node),
+    /// The bound geometry exceeds the coordinate range of a required stage.
+    Launch,
     /// The unit references memory not configured by this runtime.
     Unplaced(Memory),
     /// A contract was violated. Compiled code broke its description, for

@@ -744,6 +744,7 @@ mod unit {
             uses: fields(uses),
             determines: fields(determines),
             extent: None,
+            requires: Vec::new(),
             fast: None,
         }
     }
@@ -1588,6 +1589,69 @@ mod unit {
             bounded.consumers(count),
             [Consumer::Stage(1), Consumer::Result(0)]
         );
+    }
+
+    #[test]
+    fn required_source_coordinates_cover_the_bound_nonempty_domain() {
+        let span = CoordinateSpan {
+            domain: at(0),
+            axis: 0,
+        };
+        let min = i64::from(i32::MIN);
+        let max = i64::from(i32::MAX);
+        for (origin, extent, ok) in [
+            (min, 1 << 32, true),
+            (max, 1, true),
+            (max, 2, false),
+            (min - 1, 1, false),
+            (min, (1 << 32) + 1, false),
+            (i64::MAX, u64::MAX, false),
+            (i64::MIN, 0, true),
+        ] {
+            let axis = Axis { origin, extent };
+            assert_eq!(span.holds(&ShapeValue::Domain(vec![axis])), ok);
+            assert!(span.holds(&ShapeValue::Domain(vec![
+                axis,
+                Axis {
+                    origin: 0,
+                    extent: 0
+                }
+            ])));
+        }
+        let unit = |requires, uses: &[u32]| Unit {
+            shape_fields: vec![ShapeField::Domain { rank: 1 }, ShapeField::Length],
+            stages: vec![
+                stage(&[], &[], &[0, 1]),
+                Stage {
+                    requires: vec![requires],
+                    ..stage(&[], uses, &[])
+                },
+            ],
+            ..Unit::default()
+        };
+        unit(span.clone(), &[0]).check().unwrap();
+        for (invalid, uses) in [
+            (span.clone(), vec![]),
+            (
+                CoordinateSpan {
+                    axis: 1,
+                    ..span.clone()
+                },
+                vec![0],
+            ),
+            (
+                CoordinateSpan {
+                    domain: at(1),
+                    ..span
+                },
+                vec![1],
+            ),
+        ] {
+            assert_eq!(
+                unit(invalid, &uses).check().defect(),
+                Some(Defect::CoordinateSpan(1))
+            );
+        }
     }
 
     #[test]
