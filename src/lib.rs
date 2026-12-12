@@ -683,20 +683,6 @@ pub struct WrittenRange {
     pub bytes: std::ops::Range<usize>,
 }
 
-/// Why a supplier's step decision cannot be used. `Writes`: the write set is
-/// empty, repeats a State, names one not declared, or holds one that no arm
-/// writes. `ArmWrites`: the arm writes a State outside the write set, or one
-/// twice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecisionDefect {
-    Kind,
-    Writes,
-    Arms,
-    Variant { arm: usize },
-    Location { arm: usize },
-    ArmWrites { arm: usize },
-}
-
 /// A document default for counting the work of an accepted update. The
 /// expression has scalar Int kind and is evaluated on the update's input
 /// snapshot. Its source spelling is retained for presentation.
