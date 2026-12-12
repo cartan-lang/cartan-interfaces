@@ -1,6 +1,6 @@
 # Working in cartan-interfaces
 
-Read README and the crate header in `src/lib.rs` first. The shared rules are
+Read the crate header in `src/lib.rs` first. The shared rules are
 in Cartan's [AGENTS.md](../cartan/AGENTS.md); this file adds only what is
 specific to this repository.
 
