@@ -1007,14 +1007,18 @@ pub struct Selection {
 /// A unit supplies either compiled target code or explicit native host code.
 /// Gap: mixing host and compiled stages within one unit is unspecified.
 ///
-/// A stage is launched once, or over an extent: a domain or a length that
-/// the runtime holds before the launch. A stage with an extent computes each
-/// site of it independently: at one site it reads nothing the stage writes at
-/// another, and so lists no slot among both its reads and its writes. A
-/// target may therefore visit the sites in any order or all at once. When
-/// the extent counts no sites the stage is not launched. An
-/// extent that is not fixed is among the stage's `uses`, so the code finds
-/// it in its frame.
+/// A stage without an extent runs once. Otherwise the runtime holds its
+/// full extent, a domain or length, before launch. A runtime extent is among
+/// the stage's `uses`. Sites are independent. At one site the stage reads
+/// nothing it writes at another, and lists no slot among both its reads and
+/// its writes. A target may visit the sites in any order or all at once.
+///
+/// Each launch visits exactly one rectangular [`Window`] within that extent.
+/// The default is the whole extent. The runtime may partition the work into
+/// disjoint windows covering every site once, except that a stage determining
+/// shape values must use the whole extent in one launch. Empty windows issue
+/// no work. Storage and shape words keep their full-domain meanings across
+/// launches. A stage's results are available after all its windows complete.
 ///
 /// A runtime that submits stages without waiting keeps the contents of a
 /// region until every submitted stage that reads or writes it has completed.
@@ -1146,25 +1150,57 @@ pub enum Target {
     Cuda,
 }
 
-/// A stage's launch arguments as a sequence of words: regions followed by
-/// shape values. [`Stage::frame`] derives this sequence for both supplier
-/// and runtime.
+/// One axis of a launch window, expressed in sites relative to the full
+/// extent. A length has one axis. A domain uses its declared axis order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowAxis {
+    /// Unsigned offset from the axis origin. The origin may be negative.
+    pub first: u64,
+    /// Number of sites from `first`. The interval must fit without clipping.
+    /// A zero count may start at the end of the axis.
+    pub count: u64,
+}
+
+/// The window portion of a stage's [`Frame`], shared by both of its entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowLayout {
+    /// Index of the first window word, immediately after the shape words.
+    pub start: u32,
+    /// The category and rank of the full dispatch extent.
+    pub extent: ShapeField,
+    /// Whether the stage determines shapes and requires a whole window.
+    pub whole_only: bool,
+}
+
+/// A checked, rectangular portion of the full stage extent. Its axes are
+/// borrowed from the launch frame. Each site's offset in the whole domain
+/// is the window's first offset plus that site's offset within the window.
+/// Its coordinate adds the signed domain origin to the whole-domain offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window<'a>(&'a [u64]);
+
+/// A stage's launch arguments as a sequence of words. [`Stage::frame`]
+/// derives this sequence for both supplier and runtime.
 ///
 /// Words appear in read-slot order, write-slot order, consumed-shape order
 /// and produced-shape order. Each slot occupies one word locating its region.
 /// Presence occupies one word, either 0 or 1; length occupies one word; a
-/// domain occupies two words per axis, origin followed by extent.
+/// domain occupies two words per axis, origin followed by extent. A stage
+/// with an extent appends two unsigned words per [`WindowAxis`], first
+/// followed by count, even for a fixed extent or a whole window.
 ///
-/// The runtime initializes region words and consumed shape values before
-/// launch. The stage writes the shape values it determines. Words for
-/// inapplicable slots or shape fields within an absent Optional are zero, and
-/// code must not read through them.
+/// The runtime initializes region words, consumed shape values and the
+/// window before launch. The stage writes the shape values it determines.
+/// Words for inapplicable slots or shape fields within an absent Optional
+/// are zero, and code must not read through them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Frame {
     /// Slots in frame order. Entry `i` locates its region at word `i`.
     pub slots: Vec<Slot>,
     /// Shape references and their starting word indices, in frame order.
     pub shapes: Vec<(ShapeRef, u32)>,
+    /// Present exactly when the stage has an extent.
+    pub window: Option<WindowLayout>,
     /// The frame's word count.
     pub words: u32,
 }
@@ -1395,8 +1431,8 @@ pub enum Code {
     /// that memory. A region may lie at offset zero: code learns which slots
     /// apply from shape values, never by testing a region word.
     ///
-    /// A stage with an extent is still one call: the function itself visits
-    /// every site of the extent.
+    /// Each window is one call. The function itself visits every site of
+    /// that window.
     Wasm(Vec<u8>),
     /// Metal Shading Language source, compiled by the runtime with fast
     /// math disabled, so that each operation is done as written. Its native
@@ -1412,11 +1448,11 @@ pub enum Code {
     /// is private to its launch until the launch completes, and the kernel
     /// may write it.
     ///
-    /// A stage with an extent is dispatched over a grid with one thread for
-    /// each site. A thread's position along the grid's first dimension is its
-    /// site's offset from the origin on the last axis; the second dimension
-    /// is the axis before that, and the third is the row-major ordinal over all remaining leading axes. A thread
-    /// whose position lies outside the extent does nothing, so a runtime may
+    /// A window is dispatched over a grid with one thread for each site.
+    /// [`Window::launch_dimensions`] gives the logical grid. Each thread's
+    /// position is relative to the window. It adds the first offset on each
+    /// axis to obtain its full-domain position. A thread whose position
+    /// lies outside the window does nothing, so a runtime may
     /// round the grid up. A stage with no extent is dispatched with one
     /// thread. How threads are grouped is the runtime's choice, and a kernel
     /// does not depend on it.
@@ -1424,9 +1460,6 @@ pub enum Code {
     /// A stage that determines shape values writes them into its frame, where
     /// the runtime reads them once the stage has completed. Scalars are those
     /// Metal has, so no 64-bit Real is stored.
-    ///
-    /// The physical grid uses the checked site counts from
-    /// [`ShapeValue::launch_dimensions`].
     ///
     /// Gap: a shape value determined on a device reaches a later stage on
     /// that device only through the host, which waits for it and writes it
@@ -1457,14 +1490,13 @@ pub enum Code {
     /// by selecting or aliasing existing storage requires no kernel or
     /// allocation of its own.
     ///
-    /// A stage visits a nonempty extent in full in one launch. Its extent is
-    /// a length or a positive-rank domain.
-    /// The logical grid follows [`ShapeValue::launch_dimensions`]: x is the
-    /// last axis, y the preceding axis, and z spans the remaining axes in
-    /// row-major order. Each site executes exactly once. Different sites
+    /// The extent is a length or a positive-rank domain. The logical grid
+    /// follows [`Window::launch_dimensions`]. Offsets within that grid are
+    /// relative to the window. Add each axis's first offset before indexing
+    /// the whole domain. Each site executes exactly once. Different sites
     /// write disjoint bytes. Unused block and grid dimensions are one.
     /// Any legal positive physical dimensions on the active axes must cover
-    /// the assigned sites, including a grid smaller than the extent and
+    /// the assigned sites, including a grid smaller than the window and
     /// padding outside it. Domain origins are signed 64-bit values. Extents
     /// and site offsets are unsigned 64-bit values.
     ///
@@ -2332,7 +2364,7 @@ pub enum Stop {
 pub mod backend {
     //! The interface a target backend offers the runtime.
 
-    use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target};
+    use super::{Checked, Code, FastEntry, HostDefect, Memory, ShapeValue, Target, WindowLayout};
 
     /// An in-process native read binding. Its concrete platform type identifies
     /// the device, physical allocation and region; no raw pointer ABI is implied.
@@ -2360,6 +2392,8 @@ pub mod backend {
         /// The stage each entry belongs to.
         pub(crate) stages: Vec<usize>,
         pub(crate) fast: Vec<Option<(usize, FastEntry)>>,
+        /// One window layout per stage, shared by its ordinary and fast entries.
+        pub(crate) windows: Vec<Option<WindowLayout>>,
     }
 
     /// An operation of [`Backend`] that may allocate run storage, with the
@@ -2382,6 +2416,7 @@ pub mod backend {
             prepared: Prepared,
             entry: usize,
             frame: &'a [u64],
+            /// Full extent, independent of the window in `frame`.
             extent: Option<&'a ShapeValue>,
             keep: bool,
         },
@@ -2429,7 +2464,7 @@ pub mod backend {
     ///
     /// An accepted launch with neither [`DeviceEvent::Issued`] nor
     /// [`DeviceEvent::Unconfirmed`] by the time it is settled issued nothing.
-    /// A launch over an empty extent issues nothing, and one of a stage with
+    /// A launch over an empty window issues nothing, and one of a stage with
     /// no extent issues once.
     #[derive(Debug)]
     pub enum DeviceEvent<'a> {
@@ -2594,7 +2629,9 @@ pub mod backend {
 
         /// Submit one stage of prepared code at `entry`, numbered as
         /// [`Entries`] numbers the unit's entries, with its frame words, over
-        /// its extent if it has one. The entry is the stage's own or, for a
+        /// its frame's window if it has one. The supplied extent is the full
+        /// bound extent. [`Entries::checked_window`] validates the window
+        /// before dispatch. The entry is the stage's own or, for a
         /// frame that passes its tests, the stage's fast entry, as
         /// [`Entries::launched`] chooses; the backend runs the entry it is
         /// given and takes the stage from [`Entries::stage`]. With `keep`,

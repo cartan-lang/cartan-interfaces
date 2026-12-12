@@ -1695,6 +1695,7 @@ mod unit {
         let frame = |words| Frame {
             slots: Vec::new(),
             shapes: Vec::new(),
+            window: None,
             words,
         };
         let launched = Stage {
@@ -1809,12 +1810,17 @@ mod unit {
             size(usize::MAX).check().defect(),
             Some(Defect::FrameTooLarge(0))
         );
-        let mut unit = size((u32::MAX / 2) as usize);
-        unit.stages.push(Stage {
-            extent: Some(cells(1)),
-            ..stage(&[], &[0], &[])
-        });
-        unit.check().expect("a frame below the word limit fits");
+        let windowed = |rank| {
+            let mut unit = size(rank);
+            unit.stages.push(Stage {
+                extent: Some(cells(1)),
+                ..stage(&[], &[0], &[])
+            });
+            unit.check()
+        };
+        let limit = (u32::MAX / 2) as usize;
+        assert_eq!(windowed(limit).defect(), Some(Defect::FrameTooLarge(1)));
+        windowed(limit - 1).expect("the last two words hold the window");
     }
 
     #[test]
@@ -1837,6 +1843,150 @@ mod unit {
         let shapes = [(ShapeRef(0), 2), (ShapeRef(1), 3), (ShapeRef(2), 7)];
         assert_eq!(frame.shapes, shapes);
         assert_eq!(frame.words, 8);
+        assert_eq!(frame.window, None);
+        let domain = ShapeValue::Domain(vec![
+            Axis {
+                origin: -3,
+                extent: 5,
+            },
+            Axis {
+                origin: 9,
+                extent: 7,
+            },
+        ]);
+        let mut words = [3, 1, 1, (-3i64) as u64, 5, 9, 7, 0, 0, 0, 0, 0];
+        assert!(frame.set_window(&mut words[..8], &domain, None).is_none());
+        let frame = Stage {
+            extent: Some(at(1)),
+            ..stage
+        }
+        .frame(&fields);
+        assert_eq!(frame.shapes, shapes);
+        assert_eq!(frame.window.unwrap().start, 8);
+        assert_eq!(frame.words, 12);
+        frame.set_window(&mut words, &domain, None).unwrap();
+        assert_eq!(words, [3, 1, 1, (-3i64) as u64, 5, 9, 7, 0, 0, 5, 0, 7]);
+        // This stage determines a length. Only a whole window is defined.
+        let part = [
+            WindowAxis { first: 0, count: 5 },
+            WindowAxis { first: 2, count: 5 },
+        ];
+        assert!(frame.set_window(&mut words, &domain, Some(&part)).is_none());
+        assert_eq!(
+            frame
+                .checked_window(&words, &domain)
+                .unwrap()
+                .launch_dimensions(),
+            Some([7, 5, 1])
+        );
+        words[11] = 6;
+        assert!(frame.checked_window(&words, &domain).is_none());
+    }
+
+    #[test]
+    fn a_length_window_accepts_the_empty_endpoint_but_never_clips() {
+        let extent = ShapeValue::Length(8);
+        let frame = Stage {
+            extent: Some(ShapeEntry::Fixed(extent.clone())),
+            ..Stage::default()
+        }
+        .frame(&[]);
+        let mut words = [0; 2];
+        frame.set_window(&mut words, &extent, None).unwrap();
+        assert_eq!(words, [0, 8]);
+        let end = WindowAxis { first: 8, count: 0 };
+        frame.set_window(&mut words, &extent, Some(&[end])).unwrap();
+        let empty = frame.checked_window(&words, &extent).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(empty.launch_dimensions(), Some([0, 1, 1]));
+        for bad in [
+            vec![],
+            vec![end; 2],
+            vec![WindowAxis { first: 9, count: 0 }],
+            vec![WindowAxis { first: 7, count: 2 }],
+        ] {
+            assert!(frame.set_window(&mut words, &extent, Some(&bad)).is_none());
+            assert_eq!(words, [8, 0]);
+        }
+        for bad in [&[0][..], &[0, 8, 0], &[1, u64::MAX]] {
+            assert!(frame.checked_window(bad, &extent).is_none());
+        }
+        let domain = ShapeValue::Domain(vec![Axis {
+            origin: 0,
+            extent: 8,
+        }]);
+        assert!(frame.checked_window(&words, &domain).is_none());
+    }
+
+    #[test]
+    fn ordinary_and_fast_entries_share_window_offsets_in_domain_order() {
+        let axes = [
+            Axis {
+                origin: -7,
+                extent: 9,
+            },
+            Axis {
+                origin: 100,
+                extent: 5,
+            },
+            Axis {
+                origin: i64::MIN,
+                extent: u64::MAX,
+            },
+        ];
+        let selected = [
+            WindowAxis { first: 2, count: 1 },
+            WindowAxis { first: 3, count: 2 },
+            WindowAxis {
+                first: u64::MAX - 3,
+                count: 3,
+            },
+        ];
+        for (rank, dimensions) in [(1, [1, 1, 1]), (2, [2, 1, 1]), (3, [3, 2, 1])] {
+            let domain = ShapeValue::Domain(axes[..rank].to_vec());
+            let unit = Unit {
+                stages: vec![Stage {
+                    entry: "fill".into(),
+                    extent: Some(ShapeEntry::Fixed(domain.clone())),
+                    fast: Some(FastEntry {
+                        entry: "interior".into(),
+                        tests: vec![FrameTest::Equal(
+                            FrameValue::Word(0),
+                            FrameValue::Constant(2),
+                        )],
+                    }),
+                    ..Stage::default()
+                }],
+                ..Unit::default()
+            }
+            .check()
+            .unwrap();
+            let entries = backend::Entries::of(unit.unit());
+            let frame = unit.unit().stages[0].frame(&[]);
+            let mut words = vec![0; 2 * rank];
+            frame.set_window(&mut words, &domain, None).unwrap();
+            assert_eq!(entries.launched(0, &words), 0);
+            let whole = entries.checked_window(0, &words, &domain).unwrap();
+            assert_eq!(whole.launch_dimensions(), domain.launch_dimensions());
+            assert!(whole
+                .axes()
+                .zip(axes)
+                .all(|(part, axis)| part.first == 0 && part.count == axis.extent));
+            frame
+                .set_window(&mut words, &domain, Some(&selected[..rank]))
+                .unwrap();
+            assert_eq!(entries.launched(0, &words), 1);
+            let part = entries.checked_window(1, &words, &domain).unwrap();
+            assert_eq!(part.axes().collect::<Vec<_>>(), selected[..rank]);
+            assert_eq!(part.launch_dimensions(), Some(dimensions));
+            assert!(!part.is_empty());
+            assert_eq!(entries.checked_window(0, &words, &domain), Some(part));
+            // Check every axis, including after a zero count. The last
+            // interval must fit even when its endpoint would wrap u64.
+            words[1] = 0;
+            *words.last_mut().unwrap() = u64::MAX;
+            assert!(entries.checked_window(1, &words, &domain).is_none());
+        }
     }
 
     /// A unit whose sole result is a braced Sum of an Array of Reals or a

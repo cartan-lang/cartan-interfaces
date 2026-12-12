@@ -1039,6 +1039,17 @@ fn repeat(
 
 // Units: compiled code descriptions
 
+fn grid(mut counts: impl DoubleEndedIterator<Item = u64> + Clone) -> Option<[u64; 3]> {
+    if counts.clone().any(|count| count == 0) {
+        return Some([0, 1, 1]);
+    }
+    let x = counts.next_back().unwrap_or(1);
+    let y = counts.next_back().unwrap_or(1);
+    let z = counts.try_fold(1u64, u64::checked_mul)?;
+    x.checked_mul(y)?.checked_mul(z)?;
+    Some([x, y, z])
+}
+
 impl ShapeValue {
     /// The element count of a length or domain. Returns `None` for presence
     /// or a count exceeding 64 bits.
@@ -1053,27 +1064,26 @@ impl ShapeValue {
         }
     }
 
-    /// Logical thread counts along x, y and z for a numerical stage. The
+    fn axis_sizes(&self) -> Option<impl DoubleEndedIterator<Item = u64> + Clone + '_> {
+        let (length, axes) = match self {
+            Self::Length(n) => (Some(*n), &[][..]),
+            Self::Domain(axes) => (None, axes.as_slice()),
+            Self::Presence(_) | Self::EncodedLength(_) => return None,
+        };
+        Some(
+            length
+                .into_iter()
+                .chain(axes.iter().map(|axis| axis.extent)),
+        )
+    }
+
+    /// Logical thread counts along x, y and z for a whole extent. The
     /// last two domain axes map to x and y. The leading axes map to z as
     /// one row-major ordinal. Empty domains require no launch. A length
     /// uses x alone. Non-dispatch shapes and overflowing site counts
     /// have no launch dimensions.
     pub fn launch_dimensions(&self) -> Option<[u64; 3]> {
-        match self {
-            Self::Length(n) => Some([*n, 1, 1]),
-            Self::Domain(axes) => {
-                if axes.iter().any(|axis| axis.extent == 0) {
-                    return Some([0, 1, 1]);
-                }
-                let mut sizes = axes.iter().rev().map(|axis| axis.extent);
-                let x = sizes.next().unwrap_or(1);
-                let y = sizes.next().unwrap_or(1);
-                let z = sizes.try_fold(1u64, u64::checked_mul)?;
-                x.checked_mul(y)?.checked_mul(z)?;
-                Some([x, y, z])
-            }
-            Self::Presence(_) | Self::EncodedLength(_) => None,
-        }
+        grid(self.axis_sizes()?)
     }
 
     /// Whether this denotes Optional absence. An absent value has neither
@@ -1096,6 +1106,108 @@ impl ShapeValue {
             (ShapeValue::Domain(axes), ShapeField::Domain { rank }) => axes.len() == rank,
             _ => false,
         }
+    }
+}
+
+impl WindowLayout {
+    fn end(self) -> Option<u32> {
+        self.start.checked_add(match self.extent {
+            ShapeField::Length => 2,
+            ShapeField::Domain { .. } => self.extent.checked_words()?,
+            ShapeField::Presence | ShapeField::EncodedLength => return None,
+        })
+    }
+
+    fn check(
+        self,
+        words: usize,
+        extent: &ShapeValue,
+        axes: Option<impl ExactSizeIterator<Item = WindowAxis>>,
+    ) -> Option<()> {
+        if words != self.end()? as usize || !extent.is(self.extent) {
+            return None;
+        }
+        if let Some(axes) = axes {
+            if axes.len() != (words - self.start as usize) / 2 {
+                return None;
+            }
+            for (WindowAxis { first, count }, size) in axes.zip(extent.axis_sizes()?) {
+                if first > size || count > size - first || (self.whole_only && count != size) {
+                    return None;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn read<'a>(self, words: &'a [u64], extent: &ShapeValue) -> Option<Window<'a>> {
+        let window = Window(words.get(self.start as usize..)?);
+        self.check(words.len(), extent, Some(window.axes()))?;
+        Some(window)
+    }
+}
+
+impl Frame {
+    /// Set the window of a stage with an extent. Passing no axes selects
+    /// the whole extent. A mismatched frame or extent, a wrong rank, an
+    /// out-of-bounds interval, or a partial window for a shape producer
+    /// returns `None` without changing any words.
+    pub fn set_window(
+        &self,
+        words: &mut [u64],
+        extent: &ShapeValue,
+        axes: Option<&[WindowAxis]>,
+    ) -> Option<()> {
+        let layout = self.window?;
+        if words.len() != self.words as usize {
+            return None;
+        }
+        layout.check(words.len(), extent, axes.map(|axes| axes.iter().copied()))?;
+        let pairs = words[layout.start as usize..].chunks_exact_mut(2);
+        for (i, (pair, size)) in pairs.zip(extent.axis_sizes()?).enumerate() {
+            let axis = axes.map_or(
+                WindowAxis {
+                    first: 0,
+                    count: size,
+                },
+                |axes| axes[i],
+            );
+            pair.copy_from_slice(&[axis.first, axis.count]);
+        }
+        Some(())
+    }
+
+    /// Read a launch window from this exact frame, validating all its
+    /// intervals against the full bound extent. A scalar stage has no window.
+    pub fn checked_window<'a>(&self, words: &'a [u64], extent: &ShapeValue) -> Option<Window<'a>> {
+        if words.len() != self.words as usize {
+            return None;
+        }
+        self.window?.read(words, extent)
+    }
+}
+
+impl<'a> Window<'a> {
+    /// The window's offsets and counts in domain order.
+    pub fn axes(
+        self,
+    ) -> impl DoubleEndedIterator<Item = WindowAxis> + ExactSizeIterator + Clone + 'a {
+        self.0.chunks_exact(2).map(|pair| WindowAxis {
+            first: pair[0],
+            count: pair[1],
+        })
+    }
+
+    /// Whether this launch visits no sites.
+    pub fn is_empty(self) -> bool {
+        self.axes().any(|axis| axis.count == 0)
+    }
+
+    /// Logical thread counts from the window's counts, in the order of
+    /// [`ShapeValue::launch_dimensions`]. A valid window may still have
+    /// more sites than a 64-bit launch can represent.
+    pub fn launch_dimensions(self) -> Option<[u64; 3]> {
+        grid(self.axes().map(|axis| axis.count))
     }
 }
 
@@ -1433,7 +1545,22 @@ impl Stage {
             let field = shape_fields.get(shape.0 as usize)?;
             words = words.checked_add(field.checked_words()?)?;
         }
+        let window = if let Some(extent) = &self.extent {
+            let layout = WindowLayout {
+                start: words,
+                extent: match extent {
+                    ShapeEntry::Fixed(value) => value_field(value),
+                    ShapeEntry::Runtime(shape) => *shape_fields.get(shape.0 as usize)?,
+                },
+                whole_only: !self.determines.is_empty(),
+            };
+            words = layout.end()?;
+            Some(layout)
+        } else {
+            None
+        };
         Some(Frame {
+            window,
             slots,
             shapes,
             words,
@@ -2685,7 +2812,9 @@ impl Entries {
             .collect();
         let mut stages: Vec<usize> = (0..unit.stages.len()).collect();
         let mut fast = Vec::with_capacity(unit.stages.len());
+        let mut windows = Vec::with_capacity(unit.stages.len());
         for (index, stage) in unit.stages.iter().enumerate() {
+            windows.push(stage.frame(&unit.shape_fields).window);
             fast.push(stage.fast.as_ref().map(|entry| {
                 names.push(entry.entry.clone());
                 stages.push(index);
@@ -2696,6 +2825,7 @@ impl Entries {
             names,
             stages,
             fast,
+            windows,
         }
     }
 
@@ -2707,6 +2837,17 @@ impl Entries {
     /// The stage an entry belongs to.
     pub fn stage(&self, entry: usize) -> usize {
         self.stages[entry]
+    }
+
+    /// Validate the window of either entry against the full extent held for
+    /// this launch. A stage without an extent has no window.
+    pub fn checked_window<'a>(
+        &self,
+        entry: usize,
+        frame: &'a [u64],
+        extent: &ShapeValue,
+    ) -> Option<Window<'a>> {
+        self.windows[*self.stages.get(entry)?]?.read(frame, extent)
     }
 
     /// The number of the entry a stage launches with these frame words: its
