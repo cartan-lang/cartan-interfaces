@@ -3563,39 +3563,6 @@ pub enum Unshown {
     Fiber,
 }
 
-/// The meaning of a text span. A frontend chooses its appearance; these
-/// roles prescribe no color, font, terminal attribute or screen geometry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ink {
-    Heading,
-    /// The headings of a table's columns.
-    Columns,
-    /// A command, option, component, view or value name that can be typed.
-    Name,
-    /// An argument placeholder such as DEMAND.
-    Placeholder,
-    /// An explanation, never a value.
-    Summary,
-    /// A label, such as a diagnostic location or line number.
-    Label,
-    /// The mark identifying the source a diagnostic is about.
-    Failing,
-}
-
-/// Captured display text and its semantic role, if any.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Span {
-    pub text: String,
-    pub ink: Option<Ink>,
-}
-
-/// Captured display text in span order. Formatting belongs to the producer;
-/// a frontend may wrap or lay out this text without rewording diagnostics.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Line {
-    pub spans: Vec<Span>,
-}
-
 // Well-formedness checks and all other implementations.
 mod checks;
 
