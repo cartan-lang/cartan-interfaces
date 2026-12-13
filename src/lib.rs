@@ -2891,6 +2891,18 @@ pub mod execution {
     /// asking again. Only evicting the artifact lets the engine ask again,
     /// and a refusal is not cached as an artifact.
     pub trait Provider {
+        /// A device-resident implementation of a conditional update, when
+        /// the supplier can realize the checked transition on this target
+        /// and honor all explicit emission choices. Absence leaves each
+        /// arm's ordinary demands available.
+        fn guarded_transition(
+            &self,
+            _update: c::UpdateId,
+            _target: c::Target,
+        ) -> Option<GuardedTransition> {
+            None
+        }
+
         /// The identity of the accepted program, which gives the roots their
         /// meaning. An edit that changes what any root computes changes the
         /// scope, even where the program's description and every unit's
@@ -2944,6 +2956,31 @@ pub mod execution {
         /// and its code, as [`Artifact::Stages`] would hold them, so either
         /// route runs from this one artifact.
         WithSites(c::EmittedSites),
+    }
+
+    /// A numerical transition over one committing arm and one exiting arm.
+    /// Every port belongs to the unit's private scope. Its progress State
+    /// must be distinct from every program State. Other inputs are bound
+    /// from the entry snapshot. A derived input has its ordinary canonical
+    /// identity and must be needed before the selector chooses an arm.
+    /// Its results are unconditional `Next` demands
+    /// for the update's writes and progress, preserving each input State's
+    /// kind, layout and shape. The unit needs no host selection or measured
+    /// shape between iterations. It preserves every arm's accepted emission
+    /// choices and may not expose a failure from an unselected arm.
+    ///
+    /// Progress is a scalar Int in I32 storage. It starts at zero. Each
+    /// commit adds one and installs all the arm's writes from the prior
+    /// snapshot. Exit preserves State and changes the count `n` to `-1-n`.
+    /// An invalid selector sets progress to `i32::MIN` and preserves State.
+    /// Once negative, progress and State stay unchanged. At most
+    /// `i32::MAX - 1` transitions are attempted per record. The executor
+    /// settles the device and validates this record before publishing.
+    pub struct GuardedTransition {
+        pub progress: c::StateId,
+        pub commit_arm: u32,
+        pub exit_arm: u32,
+        pub unit: c::Emitted,
     }
 
     /// The identity of the inputs an attempt reads: the provider's scope as
