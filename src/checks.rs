@@ -576,43 +576,25 @@ impl Content {
             Content::Scalar(value) => value.notation(),
             Content::String(value) => string_notation(value),
             Content::Range(range) => range.notation(),
-            Content::Fiber { components, values } => product_notation(components, values),
+            Content::Fiber(members) => format!("({})", named_members(members)),
             Content::Tuple(members) => {
                 let members: Vec<_> = members.iter().map(Content::notation).collect();
                 format!("[{}]", members.join(", "))
             }
-            Content::Struct(members) => {
-                let members: Vec<_> = members
-                    .iter()
-                    .map(|(name, value)| format!("{name}: {}", value.notation()))
-                    .collect();
-                format!("{{{}}}", members.join(", "))
-            }
+            Content::Struct(members) => format!("{{{}}}", named_members(members)),
             Content::ArraySummary(axes) => {
                 format!("domain {}", RangeValue::domain_notation(axes))
             }
-            Content::Array {
-                domain,
-                components,
-                sites,
-            } => {
+            Content::Array { domain, sites } => {
                 let mut result = format!("domain {}", RangeValue::domain_notation(domain));
                 for site in sites {
                     result.push('\n');
-                    result.push_str(&Content::site_notation(components, site));
+                    result.push_str(&site.notation());
                 }
                 result
             }
             Content::Unreadable(_) => "<unavailable>".into(),
         }
-    }
-
-    /// One Array site. A single component is written as a bare scalar.
-    pub fn site_notation(components: &[String], values: &[Datum]) -> String {
-        if let ([_], [value]) = (components, values) {
-            return value.notation();
-        }
-        product_notation(components, values)
     }
 
     /// What a session answers for a named value of the given kind:
@@ -631,13 +613,12 @@ impl Content {
     }
 }
 
-fn product_notation(components: &[String], values: &[Datum]) -> String {
-    let members: Vec<_> = components
+fn named_members(members: &[(String, Content)]) -> String {
+    let members: Vec<_> = members
         .iter()
-        .zip(values)
         .map(|(name, value)| format!("{name}: {}", value.notation()))
         .collect();
-    format!("({})", members.join(", "))
+    members.join(", ")
 }
 
 fn string_notation(value: &str) -> String {

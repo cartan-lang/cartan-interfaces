@@ -3315,13 +3315,10 @@ pub enum Datum {
 
 /// Accepted value data: decoded readback or captured descriptions, independent of storage and backend lifetimes.
 ///
-/// This is the capture profile, not a replacement for [`Kinds`] or a
-/// general representation for every language value. In particular, a
-/// fiber's flattened component labels do not establish its canonical kind.
-/// A captured value pairs this content with its producing kind tables.
+/// A captured value pairs this content with the producing [`Kinds`] tables,
+/// which define its canonical kind.
 ///
-/// Gap: additional readback capabilities, including Sum fiber decoding,
-/// paged Array payloads and direct device-backed rendering.
+/// Gap: paged Array payloads and direct device-backed rendering.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
     Absent,
@@ -3330,18 +3327,15 @@ pub enum Content {
     Scalar(Datum),
     String(String),
     Range(RangeValue),
-    /// One fiber, with one value per component in storage order.
-    Fiber {
-        components: Vec<String>,
-        values: Vec<Datum>,
-    },
-    /// One row per site in row-major order, with one value per component.
-    /// Every axis is bounded (Closed or Periodic), and the number of rows
-    /// is the product of the axis extents. The domain retains periodicity.
+    /// Fiber members in canonical kind order. Positional members use their
+    /// zero-based indices as labels.
+    Fiber(Vec<(String, Content)>),
+    /// One element's content per site in row-major order, with the last
+    /// axis varying fastest. Every axis is bounded (Closed or Periodic),
+    /// and the site count is the product of their extents.
     Array {
         domain: Vec<RangeValue>,
-        components: Vec<String>,
-        sites: Vec<Vec<Datum>>,
+        sites: Vec<Content>,
     },
     /// An accepted domain without Array element readback. Its axes may be
     /// open; this does not imply that all elements can be materialized.
@@ -3350,8 +3344,8 @@ pub enum Content {
     Tuple(Vec<Content>),
     /// Named Struct members in canonical kind order.
     Struct(Vec<(String, Content)>),
-    /// A [`Kind::Sum`]'s active variant, with its payload's content where the
-    /// variant has one. Inactive payloads are not captured.
+    /// The active variant of a [`Kind::Sum`] or [`Fiber::Sum`], with its
+    /// payload's content where the variant has one.
     Variant {
         name: String,
         payload: Option<Box<Content>>,

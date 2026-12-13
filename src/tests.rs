@@ -2874,14 +2874,12 @@ mod notation {
 
     #[test]
     fn a_statement_names_the_value_its_kind_and_its_content() {
-        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
-        let fiber = Content::Fiber {
-            components: names(&["a", "b", "c", "d"]),
-            values: vec![256.0, 128.0, 64.0, 32.0]
+        let fiber = Content::Fiber(
+            [("a", 256.0), ("b", 128.0), ("c", 64.0), ("d", 32.0)]
                 .into_iter()
-                .map(Datum::Real)
+                .map(|(name, value)| (name.into(), Content::Scalar(Datum::Real(value))))
                 .collect(),
-        };
+        );
         assert_eq!(
             fiber.statement("main", "(a: Real, b: Real, c: Real, d: Real)"),
             "main: (a: Real, b: Real, c: Real, d: Real) = (a: 256.0, b: 128.0, c: 64.0, d: 32.0)"
@@ -2911,24 +2909,57 @@ mod notation {
         );
         let array = Content::Array {
             domain: axes,
-            components: names(&["0"]),
-            sites: vec![vec![Datum::Real(0.5)], vec![Datum::Real(1.0)]],
+            sites: vec![
+                Content::Scalar(Datum::Real(0.5)),
+                Content::Scalar(Datum::Real(1.0)),
+            ],
         };
         assert_eq!(array.notation(), "domain [0..2]\n0.5\n1.0");
     }
 
     #[test]
     fn a_single_component_keeps_its_name_in_a_fiber() {
-        let components = vec!["a".into()];
-        let values = vec![Datum::Int(1)];
-        assert_eq!(Content::site_notation(&components, &values), "1");
-        let fiber = Content::Fiber { components, values };
+        let fiber = Content::Fiber(vec![("a".into(), Content::Scalar(Datum::Int(1)))]);
         for label in ["a\nb", "a\rb"] {
             assert_eq!(
                 fiber.statement(label, "(a: Int)"),
                 "result: (a: Int) = (a: 1)"
             );
         }
+    }
+
+    #[test]
+    fn array_sites_keep_their_variants_and_named_payloads_in_row_major_order() {
+        let idle = Content::Variant {
+            name: "idle".into(),
+            payload: None,
+        };
+        let mark = |count| Content::Variant {
+            name: "mark".into(),
+            payload: Some(Box::new(Content::Fiber(vec![(
+                "detail".into(),
+                Content::Fiber(vec![("count".into(), Content::Scalar(Datum::Int(count)))]),
+            )]))),
+        };
+        let array = Content::Array {
+            domain: vec![
+                RangeValue {
+                    form: AxisKind::Closed,
+                    lower: Some(-2),
+                    upper: Some(0),
+                },
+                RangeValue {
+                    form: AxisKind::Periodic,
+                    lower: Some(5),
+                    upper: Some(7),
+                },
+            ],
+            sites: vec![idle.clone(), mark(1), mark(2), idle],
+        };
+        assert_eq!(
+            array.notation(),
+            "domain [-2..0, ..5..7]\nidle\nmark((detail: (count: 1)))\nmark((detail: (count: 2)))\nidle"
+        );
     }
 
     #[test]
