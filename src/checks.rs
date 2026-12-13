@@ -1568,6 +1568,20 @@ impl Stage {
     }
 }
 
+impl StoragePlan {
+    /// The canonical path of the stored intermediate Arrays.
+    pub fn path(&self) -> String {
+        if self.stored.is_empty() {
+            return "-".into();
+        }
+        self.stored
+            .iter()
+            .map(|candidate| candidate.identity.as_str())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+}
+
 impl Unit {
     /// Validate the description's structure and supported representations.
     pub fn check(self) -> Result<Checked, Refusal> {
@@ -1581,6 +1595,16 @@ impl Unit {
     /// Return a detected defect, the validated description, or the first
     /// unsupported port.
     fn well_formed(self) -> Result<Result<Checked, Unsupported>, Defect> {
+        let plan = &self.storage_plan;
+        if plan.stored.len() > plan.candidates
+            || plan.stored.iter().any(|entry| entry.identity.is_empty())
+            || plan
+                .stored
+                .windows(2)
+                .any(|pair| pair[0].identity >= pair[1].identity)
+        {
+            return Err(Defect::StoragePlan);
+        }
         let storage = |slot: Slot| {
             self.storage
                 .get(slot.0 as usize)

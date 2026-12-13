@@ -691,6 +691,35 @@ mod layout {
 mod unit {
     use crate::*;
 
+    #[test]
+    fn emitted_storage_identities_are_unique_ordered_and_counted() {
+        let plan = |ids: &[&str], candidates| StoragePlan {
+            candidates,
+            stored: ids
+                .iter()
+                .map(|id| StoredCandidate {
+                    identity: (*id).into(),
+                    short: (*id).into(),
+                    names: Vec::new(),
+                })
+                .collect(),
+        };
+        assert_eq!(plan(&[], 3).path(), "-");
+        assert_eq!(plan(&["a", "b"], 3).path(), "a/b");
+        for storage_plan in [
+            plan(&["b", "a"], 2),
+            plan(&["a", "a"], 2),
+            plan(&["a"], 0),
+            plan(&[""], 1),
+        ] {
+            let unit = Unit {
+                storage_plan,
+                ..Unit::default()
+            };
+            assert_eq!(unit.check().defect(), Some(Defect::StoragePlan));
+        }
+    }
+
     /// Extract a validation defect when present.
     trait Outcome {
         fn defect(self) -> Option<Defect>;

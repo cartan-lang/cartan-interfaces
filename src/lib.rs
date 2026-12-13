@@ -1127,6 +1127,8 @@ pub enum FrameTest {
 /// computing a State's value does not itself write the State.
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
+    /// The storage choices used to emit this unit.
+    pub storage_plan: StoragePlan,
     /// Unique kind definitions used by ports.
     pub kinds: Kinds,
     /// Unique layout definitions used by ports.
@@ -1542,6 +1544,9 @@ pub enum PortRef {
 /// checking a description before passing it to the runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Defect {
+    /// The selected storage identities are empty, repeated, out of order,
+    /// or more numerous than the reported candidate set.
+    StoragePlan,
     UnknownSlot(Slot),
     UnknownShapeField(ShapeRef),
     /// A consumed shape value, or one required by writable storage capacity,
@@ -2194,6 +2199,25 @@ pub enum FusionChoice {
     Default,
     /// Exact opaque candidate identities to materialize; empty means fully fused.
     Materialize(Vec<String>),
+}
+
+/// The materialization choices that produced an executable unit. An
+/// inspection of that unit can report the choices directly, including for
+/// work over private inputs that have no source-level demand.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StoragePlan {
+    /// Number of logical candidates considered, including unstored ones.
+    pub candidates: usize,
+    /// Selected candidates in lexical order of their full identities.
+    pub stored: Vec<StoredCandidate>,
+}
+
+/// The identity of a selected logical Array and its display annotations.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoredCandidate {
+    pub identity: String,
+    pub short: String,
+    pub names: Vec<String>,
 }
 
 /// One logical site computation that may be materialized over its domain.
@@ -2877,6 +2901,34 @@ pub mod execution {
         pub height: u32,
     }
 
+    /// Work and transfer estimates for one logical Array, per output site.
+    /// Facts are independent of the Array's name and of the State's contents.
+    #[derive(Clone, Debug)]
+    pub struct StorageCandidate {
+        /// Opaque identity accepted by the provider for this demand group.
+        pub identity: String,
+        /// Bytes written when one element is materialized.
+        pub element_bytes: usize,
+        /// Straight-line scalar arithmetic in the element rule. Each shared
+        /// operation counts once. Array reads exclude address arithmetic
+        /// and the work of filling their source. A conditional, unsupported
+        /// operation, or exceeded analysis budget can leave this unknown.
+        pub operations: Option<usize>,
+        /// Distinct index mappings per output site under the surrounding
+        /// provisional cuts. Dynamic iteration and estimates that exceed
+        /// the analysis budget can leave this unknown.
+        pub evaluations: Option<usize>,
+        /// Whether the provisional plan stores the Array.
+        pub stored: bool,
+    }
+
+    /// Choose the full identities to store. The first argument is the provisional
+    /// selection in lexical order. The iterator computes cost records as the
+    /// policy requests them. An explicit document or caller choice takes precedence.
+    /// For fixed roots, target and provider namespace the choice is deterministic.
+    pub type SelectStorage<'a> =
+        dyn Fn(&[String], &mut dyn Iterator<Item = StorageCandidate>) -> Vec<String> + 'a;
+
     /// The source of checked artifacts for one accepted program: a compiler,
     /// or a reader of artifacts written earlier. It prepares only, and runs
     /// nothing.
@@ -2901,6 +2953,17 @@ pub mod execution {
             _target: c::Target,
         ) -> Option<GuardedTransition> {
             None
+        }
+
+        /// Prepare the guarded unit with the same storage policy as ordinary
+        /// numerical units. A provider with a fixed transition returns it.
+        fn guarded_transition_with_storage(
+            &self,
+            update: c::UpdateId,
+            target: c::Target,
+            _select: &SelectStorage<'_>,
+        ) -> Option<GuardedTransition> {
+            self.guarded_transition(update, target)
         }
 
         /// The identity of the accepted program, which gives the roots their
@@ -2938,6 +3001,18 @@ pub mod execution {
         /// looked up, and its outputs identified, by that arm. Identical
         /// code for two arms may still share backing.
         fn artifact(&self, roots: &[c::Demand], target: c::Target) -> Result<Artifact, c::Report>;
+
+        /// Prepare with a storage policy. A provider with a fixed artifact
+        /// supplies it directly. A provider offering choices calls the policy
+        /// before emission and returns the selected identities on the unit.
+        fn artifact_with_storage(
+            &self,
+            roots: &[c::Demand],
+            target: c::Target,
+            _select: &SelectStorage<'_>,
+        ) -> Result<Artifact, c::Report> {
+            self.artifact(roots, target)
+        }
     }
 
     /// A checked artifact, which a provider gives by ownership to the one
