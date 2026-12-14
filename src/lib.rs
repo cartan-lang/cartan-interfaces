@@ -2072,6 +2072,8 @@ pub enum Stop {
     Launch,
     /// The unit references memory not configured by this runtime.
     Unplaced(Memory),
+    /// A value's backing in this memory ceased to be usable.
+    LostBacking(Memory),
     /// A contract was violated. Compiled code broke its description, for
     /// example by failing to produce a declared shape value, which is a code
     /// generator defect; or an engine's caller broke the engine's contract,
@@ -3181,6 +3183,12 @@ pub mod execution {
 
         /// The account as it stands.
         fn account_view(&self, account: &Self::Account) -> AccountView<Self::Memory>;
+
+        /// At a settled boundary, report a memory whose loss leaves `value`
+        /// unusable, or `None` if its backing survives. The caller passes a
+        /// held value from `account`. The engine checks backing identities
+        /// without reading the value's bytes or issuing work.
+        fn lost_backing(&self, account: &Self::Account, value: &Self::Value) -> Option<c::Memory>;
 
         /// Set the account's live limit. Charges already made and work
         /// already issued survive a lower limit; later growth is checked
