@@ -81,7 +81,9 @@ impl Kinds {
             Kind::Struct(members) => members.iter().map(|(_, kind)| *kind).collect(),
             Kind::Tuple(positions) => positions.clone(),
             Kind::Sum(variants) => variants.iter().filter_map(|(_, kind)| *kind).collect(),
-            Kind::String | Kind::Range(_) | Kind::Fiber(_) | Kind::Array { .. } => Vec::new(),
+            Kind::None | Kind::String | Kind::Range(_) | Kind::Fiber(_) | Kind::Array { .. } => {
+                Vec::new()
+            }
         }
     }
 
@@ -220,7 +222,7 @@ impl Kinds {
                     .try_fold(0u64, |sum, kind| sum.checked_add(counts[kind.0 as usize]?))
             };
             let count = match kind {
-                Kind::Fiber(_) | Kind::Range(_) => Some(0),
+                Kind::None | Kind::Fiber(_) | Kind::Range(_) => Some(0),
                 Kind::String | Kind::Array { .. } => Some(1),
                 Kind::Optional(_) => members(&counts).and_then(|inner| inner.checked_add(1)),
                 Kind::Struct(_) | Kind::Tuple(_) | Kind::Sum(_) => members(&counts),
@@ -265,7 +267,7 @@ impl Kinds {
                     self.push_shape_fields(member, counts, fields);
                 }
             }
-            Some(Kind::Fiber(_) | Kind::Range(_)) | None => {}
+            Some(Kind::None | Kind::Fiber(_) | Kind::Range(_)) | None => {}
         }
     }
 
@@ -293,7 +295,7 @@ impl Kinds {
             members.iter().map(|(name, _)| name.clone()).collect()
         };
         let alike = match (mine, yours) {
-            (Kind::String, Kind::String) => true,
+            (Kind::None, Kind::None) | (Kind::String, Kind::String) => true,
             (Kind::Range(a), Kind::Range(b)) => a == b,
             (Kind::Fiber(a), Kind::Fiber(b)) => self.same_fiber(*a, other, *b, known),
             (
@@ -390,6 +392,7 @@ impl Kinds {
     /// A kind written as a document would write it.
     pub fn notation(&self, kind: KindRef) -> String {
         match self.get(kind) {
+            Some(Kind::None) => "None".into(),
             Some(Kind::String) => "String".into(),
             Some(Kind::Range(form)) => format!("Range<{}>", form.notation()),
             Some(Kind::Fiber(fiber)) => self.fiber_notation(*fiber),
@@ -871,6 +874,7 @@ impl Layouts {
             return false;
         };
         let answer = match (how, held.form(kinds)) {
+            (Layout::Group(parts), RepresentationForm::EmptyGroup) => parts.is_empty(),
             (Layout::Utf8, RepresentationForm::String) => true,
             (Layout::Scalar(Scalar::I64), RepresentationForm::Endpoint) => true,
             (Layout::Scalar(scalar), RepresentationForm::Scalar(primitive)) => {
@@ -944,6 +948,7 @@ impl Representation {
                 _ => RepresentationForm::Unknown,
             },
             Representation::Kind(kind) => match kinds.get(kind) {
+                Some(Kind::None) => RepresentationForm::EmptyGroup,
                 Some(Kind::String) => RepresentationForm::String,
                 Some(Kind::Range(form)) => {
                     RepresentationForm::Alike(Representation::Endpoint, form.endpoint_count())

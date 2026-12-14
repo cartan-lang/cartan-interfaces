@@ -52,8 +52,7 @@
 // Functions are resolved during analysis and are not values that cross these
 // boundaries.
 //
-// Gap: Lists, Maps, the unit kind `None` and views
-// are not yet represented.
+// Gap: Lists, Maps and views are not yet represented.
 //
 // Decide: how an authored view crosses. Its representation keeps nested
 // layout, text, readouts and graphics as structure, with references that let
@@ -215,6 +214,9 @@ pub struct KindRef(pub u32);
 /// Vector, and a Sum and a Sum fiber.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
+    /// The sole value `none`, carried by an empty [`Layout::Group`] with
+    /// zero shape fields and zero storage planes.
+    None,
     /// Decoded Unicode text, distinct from a fiber or a collection of scalars.
     String,
     /// A run of integer coordinates with a static form and runtime bounds.
@@ -495,6 +497,8 @@ pub enum Representation {
 /// down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepresentationForm {
+    /// An empty [`Layout::Group`] for [`Kind::None`].
+    EmptyGroup,
     /// [`Layout::Utf8`].
     String,
     /// A Range endpoint: [`Layout::Scalar`] of `I64`.
@@ -3321,6 +3325,8 @@ pub enum Datum {
 /// Gap: paged Array payloads and direct device-backed rendering.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
+    /// The value of [`Kind::None`] or an absent [`Kind::Optional`]. A Sum
+    /// with a declared `None` payload carries this as its payload content.
     Absent,
     /// An Optional whose payload is present, retaining nested presence.
     Present(Box<Content>),

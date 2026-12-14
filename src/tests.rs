@@ -328,6 +328,44 @@ mod layout {
     use crate::*;
 
     #[test]
+    fn none_has_one_empty_layout_and_retains_its_kind_as_a_sum_payload() {
+        let mut kinds = Kinds::default();
+        let unit = kinds.define(Kind::None);
+        let tuple = kinds.define(Kind::Tuple(vec![]));
+        let sum = kinds.define(Kind::Sum(vec![
+            ("missing".into(), Some(unit)),
+            ("retry".into(), None),
+        ]));
+        let mut other = Kinds::default();
+        other.define(Kind::String);
+        let again = other.define(Kind::None);
+        assert_eq!(kinds.check(), Ok(()));
+        assert!(kinds.same(unit, &other, again));
+        assert!(!kinds.same(unit, &kinds, tuple));
+        assert_eq!(kinds.notation(sum), "{missing: None | retry}");
+        assert_eq!(kinds.scalar_counts()[unit.0 as usize], Some(0));
+        assert_eq!(kinds.scalar_counts()[sum.0 as usize], Some(1));
+        assert!(kinds.shape_fields(sum).is_empty());
+
+        let mut layouts = Layouts::default();
+        let empty = layouts.define(Layout::Group(vec![]));
+        let tag = layouts.define(Layout::Scalar(Scalar::I32));
+        let repeated = layouts.define(Layout::Repeat {
+            part: tag,
+            count: 0,
+            plane_step: 0,
+            offset_step: 0,
+        });
+        assert!(layouts.fits(empty, &kinds, unit));
+        assert!(!layouts.fits(tag, &kinds, unit));
+        assert!(!layouts.fits(repeated, &kinds, unit));
+        let tagged = layouts.define(Layout::Group(vec![part(tag, 0, 0), part(empty, 1, 0)]));
+        assert!(layouts.fits(tagged, &kinds, sum));
+        let missing_payload = layouts.define(Layout::Group(vec![part(tag, 0, 0)]));
+        assert!(!layouts.fits(missing_payload, &kinds, sum));
+    }
+
+    #[test]
     fn range_forms_keep_endpoint_width_and_compose_as_tuple_members() {
         let mut kinds = Kinds::default();
         let mut layouts = Layouts::default();
