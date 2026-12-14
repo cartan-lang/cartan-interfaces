@@ -2,7 +2,7 @@
 //! validation.
 
 use super::backend::{
-    Backend, Cause, CodeRefusal, DeviceEvent, Entries, Fault, Prepared, RunOperation,
+    Backend, Cause, CodeRefusal, DeviceEvent, Entries, Fault, LaunchFrame, Prepared, RunOperation,
     SettlementFailure, Submitted,
 };
 use super::*;
@@ -2380,6 +2380,10 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         (**self).target()
     }
 
+    fn device_count(&self) -> usize {
+        (**self).device_count()
+    }
+
     fn supports_request_settlement(&self) -> bool {
         (**self).supports_request_settlement()
     }
@@ -2433,11 +2437,12 @@ impl<B: Backend + ?Sized> Backend for Box<B> {
         prepared: Prepared,
         entry: usize,
         frame: &[u64],
+        additional: &[LaunchFrame],
         extent: Option<&ShapeValue>,
         keep: bool,
         events: &mut dyn FnMut(DeviceEvent<'_>),
     ) -> Result<Submitted, Fault> {
-        (**self).submit(prepared, entry, frame, extent, keep, events)
+        (**self).submit(prepared, entry, frame, additional, extent, keep, events)
     }
 
     fn wait(

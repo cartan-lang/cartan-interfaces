@@ -2617,6 +2617,10 @@ mod backend {
             Target::Wasm
         }
 
+        fn device_count(&self) -> usize {
+            2
+        }
+
         fn supports_request_settlement(&self) -> bool {
             true
         }
@@ -2668,6 +2672,7 @@ mod backend {
             _: Prepared,
             _: usize,
             _: &[u64],
+            _: &[LaunchFrame],
             _: Option<&ShapeValue>,
             _: bool,
             events: &mut dyn FnMut(DeviceEvent<'_>),
@@ -2763,6 +2768,7 @@ mod backend {
     #[test]
     fn a_boxed_device_answers_each_query_as_the_device_does() {
         fn answers(device: &mut impl Backend) {
+            assert_eq!(device.device_count(), 2);
             assert!(device.supports_request_settlement());
             let region = Region {
                 base: Memory::Linear,
@@ -2785,6 +2791,7 @@ mod backend {
                 prepared: Prepared(1),
                 entry: 0,
                 frame: &frame,
+                additional: &[],
                 extent: None,
                 keep,
             };
@@ -2845,7 +2852,7 @@ mod backend {
         };
         let mut device: Box<dyn Backend> = Box::new(Probe::new());
         for ticket in 1..=4 {
-            let submitted = device.submit(Prepared(0), 0, &[7; 2], None, true, &mut sink);
+            let submitted = device.submit(Prepared(0), 0, &[7; 2], &[], None, true, &mut sink);
             assert_eq!(submitted, Ok(Submitted(ticket)));
         }
         let mut kept = [0; 2];

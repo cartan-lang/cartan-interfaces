@@ -2121,6 +2121,13 @@ pub mod backend {
         pub(crate) windows: Vec<Option<WindowLayout>>,
     }
 
+    /// One device's entry and frame for its window of a stage.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct LaunchFrame {
+        pub entry: usize,
+        pub words: Vec<u64>,
+    }
+
     /// An operation of [`Backend`] that may allocate run storage, with the
     /// arguments the runtime will call it with, as
     /// [`Backend::peak_additional_run_bytes`] bounds it before the call.
@@ -2141,6 +2148,7 @@ pub mod backend {
             prepared: Prepared,
             entry: usize,
             frame: &'a [u64],
+            additional: &'a [LaunchFrame],
             /// Full extent, independent of the window in `frame`.
             extent: Option<&'a ShapeValue>,
             keep: bool,
@@ -2250,6 +2258,11 @@ pub mod backend {
     /// accepted since the last [`Backend::finish`] form the current group.
     pub trait Backend {
         fn target(&self) -> Target;
+
+        /// Number of selected devices. At least one, fixed for this backend's lifetime.
+        fn device_count(&self) -> usize {
+            1
+        }
 
         /// Whether issued launches are reported in submission order and
         /// [`Self::finish`] drains the entire group even on failure. A caller
@@ -2362,6 +2375,17 @@ pub mod backend {
         /// given and takes the stage from [`Entries::stage`]. With `keep`,
         /// [`Backend::wait`] can copy out the frame as the stage leaves it.
         ///
+        /// The first device receives `frame`. Successive devices receive
+        /// the frames in `additional`, one each in selection order. For a
+        /// split stage the caller supplies disjoint windows covering its
+        /// intended work and selects the entry for each window separately.
+        /// Each frame describes the same stage, extent and storage. A
+        /// scalar stage, a shape producer or a request to keep a frame
+        /// uses one device. All windows share one ticket. The next stage
+        /// observes the completed writes of every window. An issued window
+        /// counts as an issue of the ticket, reported once. If any window
+        /// fails, settlement of the ticket fails and covers all its work.
+        ///
         /// `Ok` accepts the launch, and the backend must settle its ticket.
         /// `Err` refuses it before dispatch, and is the only report of the
         /// refusal: the call leaves no transfer, dispatch or other private
@@ -2375,6 +2399,7 @@ pub mod backend {
             prepared: Prepared,
             entry: usize,
             frame: &[u64],
+            additional: &[LaunchFrame],
             extent: Option<&ShapeValue>,
             keep: bool,
             events: &mut dyn FnMut(DeviceEvent<'_>),
