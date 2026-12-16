@@ -1133,6 +1133,9 @@ pub enum FrameTest {
 pub struct Unit {
     /// The storage choices used to emit this unit.
     pub storage_plan: StoragePlan,
+    /// The emission choices offered for this unit, in strict name order,
+    /// each with whether the unit was emitted with it.
+    pub emission: Vec<EmissionChoice>,
     /// Unique kind definitions used by ports.
     pub kinds: Kinds,
     /// Unique layout definitions used by ports.
@@ -1551,6 +1554,8 @@ pub enum Defect {
     /// The selected storage identities are empty, repeated, out of order,
     /// or more numerous than the reported candidate set.
     StoragePlan,
+    /// The emission choices are unnamed, repeated or out of order.
+    EmissionChoices,
     UnknownSlot(Slot),
     UnknownShapeField(ShapeRef),
     /// A consumed shape value, or one required by writable storage capacity,
@@ -1919,6 +1924,15 @@ pub struct StoredCandidate {
     pub identity: String,
     pub short: String,
     pub names: Vec<String>,
+}
+
+/// An optional pathway a supplier offered when it emitted a unit, whose
+/// alternative computes the same results, and whether it was taken.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EmissionChoice {
+    /// The supplier's name for the pathway, e.g. `fast-entry`.
+    pub name: String,
+    pub taken: bool,
 }
 
 /// One logical site computation that may be materialized over its domain.
@@ -2642,12 +2656,36 @@ pub mod execution {
         pub stored: bool,
     }
 
-    /// Choose the full identities to store. The first argument is the provisional
-    /// selection in lexical order. The iterator computes cost records as the
-    /// policy requests them. An explicit document or caller choice takes precedence.
-    /// For fixed roots, target and provider namespace the choice is deterministic.
-    pub type SelectStorage<'a> =
-        dyn Fn(&[String], &mut dyn Iterator<Item = StorageCandidate>) -> Vec<String> + 'a;
+    /// An optional pathway a provider offers before emitting a unit, whose
+    /// alternative computes the same results.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub struct EmissionOffer {
+        /// The provider's name for the pathway, e.g. `fast-entry`.
+        pub name: String,
+        /// The unit's stages it may apply to, in ascending order. A target
+        /// limit met while emitting can still leave a stage without it.
+        pub stages: Vec<u32>,
+    }
+
+    /// The caller's choices for a unit that a provider prepares. A provider
+    /// offering choices asks before emission and records the outcome on
+    /// the unit. An explicit document or caller choice takes precedence.
+    /// For fixed roots, target and provider namespace each answer is
+    /// deterministic.
+    pub trait Policy {
+        /// Choose the full identities to store. The first argument is the
+        /// provisional selection in lexical order. The iterator computes
+        /// cost records as the policy requests them.
+        fn storage(
+            &self,
+            provisional: &[String],
+            candidates: &mut dyn Iterator<Item = StorageCandidate>,
+        ) -> Vec<String>;
+
+        /// Choose the offered emission choices to take, by name. The offers
+        /// are in strict name order and follow from the stored Arrays.
+        fn emission(&self, offers: &[EmissionOffer]) -> Vec<String>;
+    }
 
     /// The source of checked artifacts for one accepted program: a compiler,
     /// or a reader of artifacts written earlier. It prepares only, and runs
@@ -2675,13 +2713,13 @@ pub mod execution {
             None
         }
 
-        /// Prepare the guarded unit with the same storage policy as ordinary
+        /// Prepare the guarded unit with the same policy as ordinary
         /// numerical units. A provider with a fixed transition returns it.
-        fn guarded_transition_with_storage(
+        fn guarded_transition_with_policy(
             &self,
             update: c::UpdateId,
             target: c::Target,
-            _select: &SelectStorage<'_>,
+            _policy: &dyn Policy,
         ) -> Option<GuardedTransition> {
             self.guarded_transition(update, target)
         }
@@ -2711,14 +2749,14 @@ pub mod execution {
         fn artifact(&self, roots: &[c::Demand], target: c::Target)
             -> Result<c::Emitted, c::Report>;
 
-        /// Prepare with a storage policy. A provider with a fixed artifact
-        /// supplies it directly. A provider offering choices calls the policy
-        /// before emission and returns the selected identities on the unit.
-        fn artifact_with_storage(
+        /// Prepare with a policy. A provider with a fixed artifact supplies
+        /// it directly. A provider offering choices asks the policy before
+        /// emission and records the outcome on the unit.
+        fn artifact_with_policy(
             &self,
             roots: &[c::Demand],
             target: c::Target,
-            _select: &SelectStorage<'_>,
+            _policy: &dyn Policy,
         ) -> Result<c::Emitted, c::Report> {
             self.artifact(roots, target)
         }

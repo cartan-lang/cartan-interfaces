@@ -1591,6 +1591,14 @@ impl Unit {
         {
             return Err(Defect::StoragePlan);
         }
+        if self.emission.iter().any(|choice| choice.name.is_empty())
+            || self
+                .emission
+                .windows(2)
+                .any(|pair| pair[0].name >= pair[1].name)
+        {
+            return Err(Defect::EmissionChoices);
+        }
         let storage = |slot: Slot| {
             self.storage
                 .get(slot.0 as usize)

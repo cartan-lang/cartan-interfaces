@@ -758,6 +758,31 @@ mod unit {
         }
     }
 
+    #[test]
+    fn emission_choices_are_named_once_in_order() {
+        let choices = |names: &[&str]| -> Vec<EmissionChoice> {
+            names
+                .iter()
+                .map(|name| EmissionChoice {
+                    name: (*name).into(),
+                    taken: true,
+                })
+                .collect()
+        };
+        let ordered = Unit {
+            emission: choices(&["fast-entry", "four-site-rows"]),
+            ..Unit::default()
+        };
+        assert_eq!(ordered.check().defect(), None);
+        for emission in [choices(&["b", "a"]), choices(&["a", "a"]), choices(&[""])] {
+            let unit = Unit {
+                emission,
+                ..Unit::default()
+            };
+            assert_eq!(unit.check().defect(), Some(Defect::EmissionChoices));
+        }
+    }
+
     /// Extract a validation defect when present.
     trait Outcome {
         fn defect(self) -> Option<Defect>;
