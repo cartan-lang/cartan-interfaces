@@ -1756,8 +1756,8 @@ pub struct Expression {
     pub kind: KindRef,
 }
 
-/// An expression with a pair of Int inputs local to an observation.
-/// Bind the two inputs in Tuple order with [`execution::Binding::Fresh`]
+/// An expression with inputs local to one observation. Bind its two Ints
+/// in Tuple order and any supplied mask with [`execution::Binding::Fresh`]
 /// at [`Node::Param`] on the observing snapshot. These identifiers are
 /// distinct from each other and all declared Params. They have no default,
 /// do not occur in [`Program::declared`] and never enter a run's State,
@@ -1766,6 +1766,8 @@ pub struct Expression {
 pub struct SizedExpression {
     pub expression: Expression,
     pub extent: [ParamId; 2],
+    /// A rank-two Int Array with bounded axes, when requested.
+    pub mask: Option<ParamId>,
 }
 
 /// A presentation of one rank-two Array of packed RGBA8 words. It may
@@ -1881,14 +1883,16 @@ pub trait Supplier {
     }
 
     /// Like [`Self::register_expression`], with a local Tuple of two Ints
-    /// named `extent` in the submitted expression. Each observation supplies
-    /// its own dimensions. The size has no effect on registration, node
-    /// identity or code selection. The local is invisible to declarations
-    /// in the document, including functions the expression calls.
+    /// named by `extent` and an optional rank-two Int Array named by `mask`.
+    /// The caller chooses distinct local names. They are invisible to the
+    /// document, including functions the expression calls. Changing the
+    /// values or dimensions at observation time leaves the registered
+    /// expression, node identity and code selection unchanged.
     fn register_with_extent(
         &mut self,
         _text: &str,
         _extent: &str,
+        _mask: Option<&str>,
     ) -> Result<SizedExpression, ExpressionError<Self::Diagnostic>> {
         Err(ExpressionError::Unsupported)
     }
