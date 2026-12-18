@@ -528,9 +528,10 @@ pub enum RepresentationForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StateId(pub u32);
 
-/// A Param takes its given or default value at initialization. A session
-/// may bind it again between attempts at the same State step. Each attempt
-/// observes an immutable binding for every Param.
+/// A declared Param takes its given or default value at initialization.
+/// A session may bind it again between attempts at the same State step.
+/// An observation can also take private inputs, identified separately
+/// from declarations. Each binding is immutable throughout its attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ParamId(pub u32);
 
@@ -1755,6 +1756,18 @@ pub struct Expression {
     pub kind: KindRef,
 }
 
+/// An expression with a pair of Int inputs local to an observation.
+/// Bind the two inputs in Tuple order with [`execution::Binding::Fresh`]
+/// at [`Node::Param`] on the observing snapshot. These identifiers are
+/// distinct from each other and all declared Params. They have no default,
+/// do not occur in [`Program::declared`] and never enter a run's State,
+/// Params or checkpoint. The same slots may serve different observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizedExpression {
+    pub expression: Expression,
+    pub extent: [ParamId; 2],
+}
+
 /// A presentation of one rank-two Array of packed RGBA8 words. It may
 /// replace a read of the Array only for display. No result of this draw
 /// can supply a demand or become part of a run.
@@ -1864,6 +1877,19 @@ pub trait Supplier {
         &mut self,
         _text: &str,
     ) -> Result<Expression, ExpressionError<Self::Diagnostic>> {
+        Err(ExpressionError::Unsupported)
+    }
+
+    /// Like [`Self::register_expression`], with a local Tuple of two Ints
+    /// named `extent` in the submitted expression. Each observation supplies
+    /// its own dimensions. The size has no effect on registration, node
+    /// identity or code selection. The local is invisible to declarations
+    /// in the document, including functions the expression calls.
+    fn register_with_extent(
+        &mut self,
+        _text: &str,
+        _extent: &str,
+    ) -> Result<SizedExpression, ExpressionError<Self::Diagnostic>> {
         Err(ExpressionError::Unsupported)
     }
 
