@@ -1808,6 +1808,21 @@ pub enum ExpressionError<D> {
     Refused(D),
 }
 
+/// A borrowed description of a binding, including parts held by the
+/// compiler. Inspecting it neither registers a demand nor supplies a value.
+/// Several fields may refer to the same structure.
+pub trait BindingStructure<'a>: Copy {
+    /// Immediate fields of a Struct in source order, including an empty
+    /// Struct. Other forms return None.
+    fn fields(self) -> Option<impl ExactSizeIterator<Item = (&'a str, Self)> + Clone>;
+
+    /// The binding itself is a function or function family.
+    fn is_function(self) -> bool;
+
+    /// The binding itself is a String.
+    fn is_string(self) -> bool;
+}
+
 /// The compiler interface consumed by the runtime.
 ///
 /// The runtime requires no syntax tree, semantic graph or knowledge of code
@@ -1846,6 +1861,11 @@ pub trait Supplier {
     type Diagnostic;
 
     fn program(&self) -> &Program;
+
+    /// Inspect a name, a qualified import or a Struct member path in
+    /// the accepted root scope. An unresolved reference returns None.
+    /// Lookup leaves declarations, computation identities and demands intact.
+    fn binding_structure<'a>(&'a self, name: &str) -> Option<impl BindingStructure<'a> + 'a>;
 
     /// Supply one unit satisfying all demands. The target governs compiled
     /// work; explicitly admitted native host operations use [`Code::Host`].
