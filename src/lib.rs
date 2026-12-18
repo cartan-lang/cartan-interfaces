@@ -1755,6 +1755,23 @@ pub struct Expression {
     pub kind: KindRef,
 }
 
+/// A presentation of one rank-two Array of packed RGBA8 words. It may
+/// replace a read of the Array only for display. No result of this draw
+/// can supply a demand or become part of a run.
+#[derive(Clone, Debug)]
+pub struct RasterShader {
+    /// Value demands at one settled step. The first two are the width and
+    /// height as Ints. The remaining scalars are Int or binary32 Real.
+    /// Bind their bits in order as 32-bit words in a read-only storage
+    /// buffer at group zero, binding zero. A nonpositive extent draws
+    /// nothing. A size beyond the device limits needs another presentation.
+    pub inputs: Vec<Node>,
+    /// WGSL for a three-vertex full-screen triangle. The entry points are
+    /// `vertex` and `fragment`. The target has the given width and height.
+    /// The first site lies at the lower left. Output is premultiplied RGBA.
+    pub wgsl: String,
+}
+
 /// How an integer workload can be counted across accepted updates.
 /// A supplier may always return `PerUpdate`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1854,6 +1871,13 @@ pub trait Supplier {
     /// to authored and registered expressions in this supplier's identity scope.
     fn work_count(&self, _expression: Expression) -> WorkCount {
         WorkCount::PerUpdate
+    }
+
+    /// Optionally shade a registered pixel plane without evaluating every
+    /// site on the run's target. The shader and its inputs belong to this
+    /// program revision. None leaves ordinary observation available.
+    fn raster_shader(&self, _expression: Expression) -> Option<RasterShader> {
+        None
     }
 
     /// A diagnostic as structured data, for an application's one formatter.
