@@ -1778,21 +1778,15 @@ pub struct BoundExpression {
     pub mask: Option<ParamId>,
 }
 
-/// A presentation of one rank-two Array of packed RGBA8 words. It may
-/// replace a read of the Array only for display. No result of this draw
-/// can supply a demand or become part of a run.
+/// A display program for a single revision. Its input nodes are scalar
+/// value demands at one settled step. Supply their bits in order as
+/// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
+/// cannot supply a demand or become part of a run.
 #[derive(Clone, Debug)]
 pub struct RasterShader {
-    /// Value demands at one settled step. The first two are the width and
-    /// height as Ints. The remaining scalars are Int or binary32 Real.
-    /// Bind their bits in order as 32-bit words in a read-only storage
-    /// buffer at group zero, binding zero. A nonpositive extent draws
-    /// nothing. A size beyond the device limits needs another presentation.
     pub inputs: Vec<Node>,
-    /// WGSL for a three-vertex full-screen triangle. The entry points are
-    /// `vertex` and `fragment`. The target has the given width and height.
-    /// The first site lies at the lower left. Output is premultiplied RGBA.
-    pub wgsl: String,
+    /// Source in the language and calling convention of the request.
+    pub source: String,
 }
 
 /// How an integer workload can be counted across accepted updates.
@@ -1932,10 +1926,28 @@ pub trait Supplier {
         WorkCount::PerUpdate
     }
 
-    /// Optionally shade a registered pixel plane without evaluating every
-    /// site on the run's target. The shader and its inputs belong to this
-    /// program revision. None leaves ordinary observation available.
+    /// Present a rank-two Array of packed RGBA8 words without evaluating
+    /// every site on the run's target. Returns WGSL for a full-screen
+    /// triangle with entry points `vertex` and `fragment`. Bind the words
+    /// at group zero, binding zero as read-only storage. The first two
+    /// words are Int width and height. A nonpositive extent draws nothing.
+    /// The first site lies at the lower left. Output is premultiplied RGBA.
+    /// None leaves ordinary observation available.
     fn raster_shader(&self, _expression: Expression) -> Option<RasterShader> {
+        None
+    }
+
+    /// Present a color at one covered sample. The expression binds two
+    /// binary32 Real coordinates and up to four interpolated binary32
+    /// Real components, in order, with no mask. They are local to each
+    /// invocation and never occur in the returned input demands.
+    ///
+    /// Returns Metal source defining
+    /// `float4 cartan_fragment(float2 xy, float4 v, constant uint* words)`.
+    /// Coordinates are normalized from the lower left of the viewport.
+    /// The result is straight RGBA. The caller supplies rasterization,
+    /// clipping and blending. None means the function cannot run here.
+    fn metal_fragment(&self, _expression: &BoundExpression) -> Option<RasterShader> {
         None
     }
 
