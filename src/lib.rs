@@ -1756,16 +1756,24 @@ pub struct Expression {
     pub kind: KindRef,
 }
 
-/// An expression with inputs local to one observation. Bind its two Ints
+/// A scalar supplied by the observer, before choosing its storage width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ScalarKind {
+    Bool,
+    Int,
+    Real,
+}
+
+/// An expression with inputs local to one observation. Bind its scalars
 /// in Tuple order and any supplied mask with [`execution::Binding::Fresh`]
 /// at [`Node::Param`] on the observing snapshot. These identifiers are
 /// distinct from each other and all declared Params. They have no default,
 /// do not occur in [`Program::declared`] and never enter a run's State,
-/// Params or checkpoint. The same slots may serve different observations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SizedExpression {
+/// Params or checkpoint. Observations may share slots of the same kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BoundExpression {
     pub expression: Expression,
-    pub extent: [ParamId; 2],
+    pub scalars: Vec<ParamId>,
     /// A rank-two Int Array with bounded axes, when requested.
     pub mask: Option<ParamId>,
 }
@@ -1902,18 +1910,19 @@ pub trait Supplier {
         Err(ExpressionError::Unsupported)
     }
 
-    /// Like [`Self::register_expression`], with a local Tuple of two Ints
-    /// named by `extent` and an optional rank-two Int Array named by `mask`.
+    /// Like [`Self::register_expression`], with a local Tuple of scalars
+    /// named by `tuple` and an optional rank-two Int Array named by `mask`.
     /// The caller chooses distinct local names. They are invisible to the
     /// document, including functions the expression calls. Changing the
     /// values or dimensions at observation time leaves the registered
     /// expression, node identity and code selection unchanged.
-    fn register_with_extent(
+    fn register_with_inputs(
         &mut self,
         _text: &str,
-        _extent: &str,
+        _tuple: &str,
+        _scalars: &[ScalarKind],
         _mask: Option<&str>,
-    ) -> Result<SizedExpression, ExpressionError<Self::Diagnostic>> {
+    ) -> Result<BoundExpression, ExpressionError<Self::Diagnostic>> {
         Err(ExpressionError::Unsupported)
     }
 
@@ -3460,6 +3469,16 @@ pub enum Datum {
     /// Range endpoints belong to [`RangeValue`], not to this variant.
     Int(i64),
     Real(f64),
+}
+
+impl Datum {
+    pub fn kind(self) -> ScalarKind {
+        match self {
+            Self::Bool(_) => ScalarKind::Bool,
+            Self::Int(_) => ScalarKind::Int,
+            Self::Real(_) => ScalarKind::Real,
+        }
+    }
 }
 
 /// Accepted value data: decoded readback or captured descriptions, independent of storage and backend lifetimes.
