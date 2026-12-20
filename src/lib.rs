@@ -1809,8 +1809,11 @@ pub struct Screen {
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<BoundExpression>,
     /// One input transition, absent if the screen has no handler. After the
-    /// dimensions and private values supply normalized x and y from the
-    /// lower left (Real), then down, drag, move, up and cancel (Bool).
+    /// dimensions and private values supply the two Real components of
+    /// the pointer position in backing pixels, x right and y up from the
+    /// lower-left edge of the addressed image. Preserve fractional and
+    /// outside positions. Then supply down, drag, move, up and cancel
+    /// (Bool), exactly one true.
     /// Accept the entire new private Struct only on success. A transition
     /// never advances science or changes the contents of a checkpoint.
     pub next: Option<BoundExpression>,
