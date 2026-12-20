@@ -63,7 +63,7 @@
 // complete the authored-view goal. Collections of a varying number of children
 // and a view's configuration are capabilities to state as they are needed.
 //
-// Widget observation covers private presentation changes. A request that
+// Screen input covers private presentation changes. A request that
 // would also change a run's Params still needs a commit rule.
 
 /// A scalar category independent of representation width.
@@ -1758,34 +1758,6 @@ pub enum ScalarKind {
     Real,
 }
 
-/// The supplier's identity for a fixed arrangement of widget instances,
-/// private fields and receiving placements. A replacement supplier may
-/// accept the same identity if those meanings are unchanged. This value
-/// grants no access to a run and is never part of a checkpoint.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Widget {
-    pub identity: [u8; 32],
-    /// Length of the private scalar Tuple, including gesture capture.
-    pub slots: usize,
-}
-
-/// How to read a block returned by a handler in an observation. The
-/// handler receives the public model and raw input. No function or
-/// layout tree passes through this interface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Activation {
-    /// Check all responses without sending input. A block supplies its
-    /// initial private Tuple. An ordinary handler supplies its usual
-    /// value and has no widget identity.
-    Install,
-    /// Deliver one input. Return the next public model and private Tuple
-    /// as a pair. Accept both together only after a successful read.
-    Respond(Widget),
-    /// Supply the arranged Tuple of paint layers to the enclosing
-    /// expression. This operation never delivers input.
-    Layers(Widget),
-}
-
 /// An expression with inputs local to one observation. Bind its scalars
 /// in Tuple order and any supplied mask with [`execution::Binding::Fresh`]
 /// at [`Node::Param`] on the observing snapshot. These identifiers are
@@ -1798,14 +1770,12 @@ pub struct BoundExpression {
     pub scalars: Vec<ParamId>,
     /// A rank-two Int Array with bounded axes, when requested.
     pub mask: Option<ParamId>,
-    /// Present for the three observations of an installed block.
-    pub widget: Option<Widget>,
 }
 
 /// The optional anonymous screen of a document. Its observations share the
-/// program's identities and read one settled science snapshot. They use
-/// neither a mask nor a widget activation. Each scalar input list begins
-/// with the drawable width and height in backing pixels, both Int.
+/// program's identities and read one settled science snapshot. Each scalar
+/// input list begins with the drawable width and height in backing pixels,
+/// both Int. None of the observations uses a mask.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
     /// A width by height Array of packed Int32 pixels. Site `[0, 0]` is
@@ -1964,18 +1934,12 @@ pub trait Supplier {
     /// document, including functions the expression calls. Changing the
     /// values or dimensions at observation time leaves the registered
     /// expression, node identity and code selection unchanged.
-    ///
-    /// For [`Activation::Respond`] and [`Activation::Layers`], the last
-    /// [`Widget::slots`] scalars supply the private Tuple in order and
-    /// are invisible to the expression. Refuse a different arrangement
-    /// or private signature before using any of the supplied values.
     fn register_with_inputs(
         &mut self,
         _text: &str,
         _tuple: &str,
         _scalars: &[ScalarKind],
         _mask: Option<&str>,
-        _activation: Option<Activation>,
     ) -> Result<BoundExpression, ExpressionError<Self::Diagnostic>> {
         Err(ExpressionError::Unsupported)
     }
