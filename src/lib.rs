@@ -1773,9 +1773,10 @@ pub struct BoundExpression {
 }
 
 /// One CPU text layout required by a screen. Both expressions take the
-/// dimensions and private fields in screen order, without masks. The
-/// host measures and rasterizes the String in its system font. Equal
-/// inputs can share a result while the font environment stays fixed.
+/// same dimensions, private fields and optional paint time as the
+/// image, without masks. The host measures and rasterizes the String
+/// in its system font. Equal inputs can share a result while the font
+/// environment stays fixed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLayout {
     /// The String to lay out. Newlines separate rows, first at the top.
@@ -1790,6 +1791,12 @@ pub struct TextLayout {
 /// both Int. Only painting takes masks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
+    /// Paint or a required layout depends on the scheduled frame time.
+    /// If true, append one Real after the private values for these
+    /// observations, before any layout metrics. Use the same monotonic
+    /// seconds for every observation of a frame. Painting never fires
+    /// an input transition.
+    pub animated: bool,
     /// Resolve these on the same snapshot as paint. A host without text
     /// layout must refuse a screen that needs it before evaluating them.
     pub layouts: Vec<TextLayout>,
@@ -1797,8 +1804,9 @@ pub struct Screen {
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
-    /// Private values follow the dimensions, then three Ints per layout
-    /// in order. Width and height are the mask extents in backing pixels.
+    /// Private values follow the dimensions, then the optional time and
+    /// three Ints per layout in order. Width and height are the mask
+    /// extents in backing pixels.
     /// Baseline is the first row's baseline measured from the bottom.
     /// Supply one mask per layout in the same order with origin [0, 0]
     /// at the lower left and coverage from 0 to 255. Painting has no effect.
@@ -1813,7 +1821,8 @@ pub struct Screen {
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), exactly one true.
+    /// (Bool), exactly one true. Finally supply the event time (Real)
+    /// in seconds on the same clock as paint, sampled at input.
     /// Accept the entire new private Struct only on success. A transition
     /// never advances science or changes the contents of a checkpoint.
     pub next: Option<BoundExpression>,
