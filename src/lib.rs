@@ -1788,7 +1788,10 @@ pub struct TextLayout {
 /// The optional anonymous screen of a document. Its observations share the
 /// program's identities and read one settled science snapshot. Each scalar
 /// input list begins with the drawable width and height in backing pixels,
-/// both Int. Only painting takes masks.
+/// both Int. Only painting takes masks. Paint and input times count
+/// monotonic seconds from installation of the screen. Subtract this
+/// origin before conversion to the program's Real width. Supply only
+/// finite, nonnegative times representable within that width's range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
     /// Paint or a required layout depends on the scheduled frame time.
