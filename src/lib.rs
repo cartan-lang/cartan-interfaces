@@ -1759,7 +1759,7 @@ pub enum ScalarKind {
 }
 
 /// An expression with inputs local to one observation. Bind its scalars
-/// in Tuple order and any supplied mask with [`execution::Binding::Fresh`]
+/// in Tuple order and its masks in order with [`execution::Binding::Fresh`]
 /// at [`Node::Param`] on the observing snapshot. These identifiers are
 /// distinct from each other and all declared Params. They have no default,
 /// do not occur in [`Program::declared`] and never enter a run's State,
@@ -1768,21 +1768,40 @@ pub enum ScalarKind {
 pub struct BoundExpression {
     pub expression: Expression,
     pub scalars: Vec<ParamId>,
-    /// A rank-two Int Array with bounded axes, when requested.
-    pub mask: Option<ParamId>,
+    /// Independent rank-two Int Arrays with bounded axes.
+    pub masks: Vec<ParamId>,
+}
+
+/// One CPU text layout required by a screen. Both expressions take the
+/// dimensions and private fields in screen order, without masks. The
+/// host measures and rasterizes the String in its system font. Equal
+/// inputs can share a result while the font environment stays fixed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLayout {
+    /// The String to lay out. Newlines separate rows, first at the top.
+    pub message: BoundExpression,
+    /// A positive Int font size in backing pixels.
+    pub size: BoundExpression,
 }
 
 /// The optional anonymous screen of a document. Its observations share the
 /// program's identities and read one settled science snapshot. Each scalar
 /// input list begins with the drawable width and height in backing pixels,
-/// both Int. None of the observations uses a mask.
+/// both Int. Only painting takes masks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
+    /// Resolve these on the same snapshot as paint. A host without text
+    /// layout must refuse a screen that needs it before evaluating them.
+    pub layouts: Vec<TextLayout>,
     /// A width by height Array of packed Int32 pixels. Site `[0, 0]` is
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
-    /// Private values follow the dimensions. Painting has no effect.
+    /// Private values follow the dimensions, then three Ints per layout
+    /// in order. Width and height are the mask extents in backing pixels.
+    /// Baseline is the first row's baseline measured from the bottom.
+    /// Supply one mask per layout in the same order with origin [0, 0]
+    /// at the lower left and coverage from 0 to 255. Painting has no effect.
     pub paint: BoundExpression,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions are supplied. The result is a Struct of Bool,
