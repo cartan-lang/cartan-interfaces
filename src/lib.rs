@@ -1824,8 +1824,12 @@ pub struct Screen {
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), exactly one true. Finally supply the event time (Real)
-    /// in seconds on the same clock as paint, sampled at input.
+    /// (Bool), digit (Int), erase and enter (Bool). A pointer event
+    /// has one pointer flag set, digit −1 and both key flags clear.
+    /// A key press has position [0, 0] and all pointer flags clear.
+    /// It supplies either a digit from 0 through 9 with both key flags
+    /// clear, or digit −1 with exactly one key flag set. Finally supply
+    /// the event time (Real) in seconds on the paint clock at input.
     /// Accept the entire new private Struct only on success. A transition
     /// never advances science or changes the contents of a checkpoint.
     pub next: Option<BoundExpression>,
