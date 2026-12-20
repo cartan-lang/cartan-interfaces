@@ -1808,9 +1808,11 @@ pub struct BoundExpression {
 /// with the drawable width and height in backing pixels, both Int.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
-    /// A zero-based width by height Array of packed Int32 pixels. Bytes
-    /// from least to most significant are straight red, green, blue and
-    /// alpha. Private values follow the dimensions. Painting has no effect.
+    /// A width by height Array of packed Int32 pixels. Site `[0, 0]` is
+    /// the lower left. The first index increases to the right. The second
+    /// increases upward and varies fastest in storage. Bytes from least
+    /// to most significant are straight red, green, blue and alpha.
+    /// Private values follow the dimensions. Painting has no effect.
     pub paint: BoundExpression,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions are supplied. The result is a Struct of Bool,
