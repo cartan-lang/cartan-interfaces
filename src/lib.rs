@@ -1802,6 +1802,29 @@ pub struct BoundExpression {
     pub widget: Option<Widget>,
 }
 
+/// The optional anonymous screen of a document. Its observations share the
+/// program's identities and read one settled science snapshot. They use
+/// neither a mask nor a widget activation. Each scalar input list begins
+/// with the drawable width and height in backing pixels, both Int.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Screen {
+    /// A zero-based width by height Array of packed Int32 pixels. Bytes
+    /// from least to most significant are straight red, green, blue and
+    /// alpha. Private values follow the dimensions. Painting has no effect.
+    pub paint: BoundExpression,
+    /// The private State fields by name, absent for a stateless screen.
+    /// Only the dimensions are supplied. The result is a Struct of Bool,
+    /// Int and Real leaves in fixed Structs and Tuples. Read leaves in
+    /// depth-first [`Content`] order when supplying private values.
+    pub initial: Option<BoundExpression>,
+    /// One input transition, absent if the screen has no handler. After the
+    /// dimensions and private values supply normalized x and y from the
+    /// lower left (Real), then down, drag, move, up and cancel (Bool).
+    /// Accept the entire new private Struct only on success. A transition
+    /// never advances science or changes the contents of a checkpoint.
+    pub next: Option<BoundExpression>,
+}
+
 /// A display program for a single revision. Its input nodes are scalar
 /// value demands at one settled step. Supply their bits in order as
 /// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
@@ -1887,6 +1910,11 @@ pub trait Supplier {
     type Diagnostic;
 
     fn program(&self) -> &Program;
+
+    /// Inspect the checked screen without requesting a frame or input.
+    fn screen(&self) -> Option<&Screen> {
+        None
+    }
 
     /// Inspect a name, a qualified import or a Struct member path in
     /// the accepted root scope. An unresolved reference returns None.
