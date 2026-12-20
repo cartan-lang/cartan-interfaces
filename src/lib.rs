@@ -1785,6 +1785,20 @@ pub struct TextLayout {
     pub size: BoundExpression,
 }
 
+/// One periodic transition of the screen's private State. Both expressions
+/// take only the dimensions and private values in the order of [`Screen`].
+/// They observe a settled science snapshot without advancing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenStep {
+    /// Positive constant interval between opportunities to advance.
+    pub period: std::time::Duration,
+    /// A Bool controlling the schedule. Absence means always enabled.
+    pub guard: Option<BoundExpression>,
+    /// The entire next private Struct, computed from one pre-step snapshot.
+    /// Publish it atomically, independently of input and painting.
+    pub next: BoundExpression,
+}
+
 /// The optional anonymous screen of a document. Its observations share the
 /// program's identities and read one settled science snapshot. Each scalar
 /// input list begins with the drawable width and height in backing pixels,
@@ -1819,6 +1833,8 @@ pub struct Screen {
     /// Int and Real leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<BoundExpression>,
+    /// Absent when the screen has no periodic update.
+    pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
     /// dimensions and private values supply the two Real components of
     /// the pointer position in backing pixels, x right and y up from the
