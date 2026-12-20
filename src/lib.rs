@@ -2173,13 +2173,9 @@ pub enum Report {
 // that fails leaves the old backing, and the values it holds, as they were.
 // Host storage belongs to the runtime and is not replaced with a backend.
 //
-// Decide: what an activation or an observation bound to an old run
-// promises when the run is replaced. One bound to an old run cannot
-// silently reach a successor run, which does not prevent the shared
-// application from registering a retained query in the new run. Whether
-// an activation and a backing stay valid for the same lifetime is settled
-// before one identity is chosen for both: storage that moves within a run
-// need not make a control stale.
+// Decide how a caller detects that the run an observation belongs to
+// has been replaced. The observation cannot silently read the new run.
+// An application can register the retained query again in the new run.
 
 /// A State step within a run. Every completed update advances the step,
 /// independently of publication.
