@@ -1863,8 +1863,17 @@ pub struct Screen {
     pub next: Option<BoundExpression>,
 }
 
+/// Where the host will present a packed pixel Array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RasterTarget {
+    /// A WebGPU render pipeline.
+    Wgsl,
+    /// A Metal fragment function.
+    Metal,
+}
+
 /// A display program for a single revision. Its input nodes are scalar
-/// value demands at one settled step. For a [screen fragment](Screen::fragment),
+/// value demands at one settled step. For a screen program,
 /// a Param in [the paint inputs](Screen::paint) takes its value from
 /// that same frame. Supply the bits of all inputs in order as
 /// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
@@ -2019,13 +2028,23 @@ pub trait Supplier {
     }
 
     /// Present a rank-two Array of packed RGBA8 words without evaluating
-    /// every site on the run's target. Returns WGSL for a full-screen
-    /// triangle with entry points `vertex` and `fragment`. Bind the words
-    /// at group zero, binding zero as read-only storage. The first two
-    /// words are Int width and height. A nonpositive extent draws nothing.
-    /// The first site lies at the lower left. Output is premultiplied RGBA.
+    /// every site on the run's target. The first two input nodes are
+    /// the exclusive Int bounds of the zero-based axes, width and height.
+    /// A nonpositive extent draws nothing. Site (0, 0) is at lower left.
+    ///
+    /// WGSL supplies a full-screen triangle with entry points `vertex`
+    /// and `fragment`. Bind the words at group zero, binding zero as
+    /// read-only storage. Output is premultiplied RGBA.
+    ///
+    /// Metal supplies `uint cartan_pixel(uint2 site, constant uint* words)`.
+    /// The host supplies an in-bounds integer site and presents the
+    /// returned packed word exactly as it would an observed Array element.
     /// None leaves ordinary observation available.
-    fn raster_shader(&self, _expression: Expression) -> Option<RasterShader> {
+    fn raster_shader(
+        &self,
+        _expression: Expression,
+        _target: RasterTarget,
+    ) -> Option<RasterShader> {
         None
     }
 
