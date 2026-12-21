@@ -1839,6 +1839,22 @@ pub struct ScreenStep {
     pub next: BoundExpression,
 }
 
+/// Optional geometry of the content area, in logical display units.
+/// Each pair contains positive integers up to 4096. The preferred initial
+/// size applies on opening. Resizes respect the minimum, maximum and
+/// width-to-height ratio, subject to the host's available space. These
+/// constants never replace the actual backing dimensions passed to paint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScreenWindow {
+    pub initial: Option<[u16; 2]>,
+    pub min: Option<[u16; 2]>,
+    pub max: Option<[u16; 2]>,
+    pub aspect: Option<[u16; 2]>,
+    /// Observe a String on the same snapshot and with the same scalar
+    /// inputs as a layout message. Omit to use the host title.
+    pub title: Option<BoundExpression>,
+}
+
 /// The optional anonymous screen of a document. Its observations share the
 /// program's identities and read one settled science snapshot. Each scalar
 /// input list begins with the drawable width and height in backing pixels,
@@ -1848,7 +1864,8 @@ pub struct ScreenStep {
 /// finite, nonnegative times representable within that width's range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
-    /// Paint or a required layout depends on the scheduled frame time.
+    pub window: ScreenWindow,
+    /// Paint, title or a required layout depends on the scheduled frame time.
     /// If true, append one Real after the private values for these
     /// observations, before any layout metrics. Use the same monotonic
     /// seconds for every observation of a frame. Painting never fires
