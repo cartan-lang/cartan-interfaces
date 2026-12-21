@@ -1856,8 +1856,9 @@ pub struct Screen {
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
     /// Private values follow the dimensions, then the optional time and
-    /// three Ints per layout in order. Width and height are the mask
-    /// extents in backing pixels.
+    /// three Ints per layout in order. Width and height describe the
+    /// visible layout in backing pixels. An editor's mask also contains
+    /// the codes specified by [its viewport](TextLayout::editor).
     /// Baseline is the first row's baseline measured from the bottom.
     /// Supply one mask per layout in the same order with origin [0, 0]
     /// at the lower left and coverage from 0 to 255. Painting has no effect.
