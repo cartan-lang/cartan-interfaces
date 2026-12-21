@@ -2018,6 +2018,16 @@ pub trait Supplier {
         None
     }
 
+    /// The document's optional terminal output, independent of its screen.
+    /// A read observes one String at the current snapshot. Supply two
+    /// positive Int scalars, the available columns and rows in terminal
+    /// cells, and no masks. The dimensions belong only to this observation.
+    /// The host presents plain text, with line feeds separating rows, and
+    /// keeps control characters inert. Reading delivers no input.
+    fn terminal(&self) -> Option<&BoundExpression> {
+        None
+    }
+
     /// Inspect a name, a qualified import or a Struct member path in
     /// the accepted root scope. An unresolved reference returns None.
     /// Lookup leaves declarations, computation identities and demands intact.
