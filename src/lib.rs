@@ -1772,7 +1772,7 @@ pub struct BoundExpression {
     pub masks: Vec<ParamId>,
 }
 
-/// One CPU text layout required by a screen. Both expressions take the
+/// One CPU text layout required by a screen. All expressions take the
 /// same dimensions, private fields and optional paint time as the
 /// image, without masks. The host measures and rasterizes the String
 /// in its system font. Equal inputs can share a result while the font
@@ -1783,6 +1783,38 @@ pub struct TextLayout {
     pub message: BoundExpression,
     /// A positive Int font size in backing pixels.
     pub size: BoundExpression,
+    /// For the screen's optional editor, four Ints giving left, bottom,
+    /// width and height in backing pixels. The message seeds the private
+    /// draft on installation. No edit enters the document or simulation.
+    /// The reported dimensions describe the visible box. The mask has
+    /// twice its height. The lower half holds glyph coverage and the
+    /// upper half holds token and selection codes at corresponding sites.
+    pub editor: Option<BoundExpression>,
+}
+
+/// One member of a screen drawing, in back-to-front order over white.
+/// Composite straight RGBA by source-over. An unavailable pass makes
+/// the complete drawing unavailable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ScreenLayer {
+    /// A packed image covering the entire backing.
+    Pixels,
+    /// Consecutive triples in a bounded rank-one Array of binary32
+    /// Products. With depth disabled, fields are x, y, r, g, b, a.
+    /// Positions are normalized from the lower left. With depth enabled,
+    /// fields are x, y, z, w, r, g, b, a in homogeneous clip coordinates.
+    /// Clip to -w through w in x and y and zero through w in z.
+    Triangles {
+        /// Depth passes in one frame share a buffer cleared to 1, test
+        /// for strictly smaller depth and write on a pass. Other layers
+        /// ignore that buffer.
+        depth: bool,
+        /// Optional sample expression with six Real inputs. Supply
+        /// normalized pixel-center x and y, then the four interpolated
+        /// components using perspective correction. Without an expression,
+        /// use those components directly as straight RGBA.
+        fragment: Option<BoundExpression>,
+    },
 }
 
 /// One periodic transition of the screen's private State. Both expressions
@@ -1817,8 +1849,8 @@ pub struct Screen {
     /// Resolve these on the same snapshot as paint. A host without text
     /// layout must refuse a screen that needs it before evaluating them.
     pub layouts: Vec<TextLayout>,
-    /// The image, or a Tuple of the image and vertices when `fragment`
-    /// is present. The image is a width by height Array of packed Int32
+    /// A single image or the Tuple of Arrays described by `layers`.
+    /// Each image is a width by height Array of packed Int32
     /// pixels. Site `[0, 0]` is
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
@@ -1830,16 +1862,8 @@ pub struct Screen {
     /// Supply one mask per layout in the same order with origin [0, 0]
     /// at the lower left and coverage from 0 to 255. Painting has no effect.
     pub paint: BoundExpression,
-    /// Optional triangle pass over the image, in vertex order. Each
-    /// consecutive triple in the bounded rank-one vertex Array forms
-    /// one triangle. Each vertex is a binary32 Product with fields
-    /// `x, y, r, g, b, a` in that order. Positions are normalized from
-    /// the lower left. Clip to the image, interpolate the last four
-    /// components and shade each covered sample at its pixel center.
-    /// The expression binds six Real scalars in the same order, with
-    /// no masks. Blend its straight RGBA result over the destination.
-    /// A host unable to shade the pass must refuse the complete frame.
-    pub fragment: Option<BoundExpression>,
+    /// Empty for a single image. Otherwise one entry per Tuple member.
+    pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions are supplied. The result is a Struct of Bool,
     /// Int and Real leaves in fixed Structs and Tuples. Read leaves in
@@ -2039,7 +2063,10 @@ pub trait Supplier {
     /// Metal supplies `uint cartan_pixel(uint2 site, constant uint* words)`.
     /// The host supplies an in-bounds integer site and presents the
     /// returned packed word exactly as it would an observed Array element.
-    /// None leaves ordinary observation available.
+    /// Use only with a Metal run. Compute the same packed Int with the
+    /// same operations and rounding as the numerical Metal fill. Capture
+    /// and presentation use the same program. None leaves ordinary
+    /// observation available.
     fn raster_shader(
         &self,
         _expression: Expression,
@@ -2052,7 +2079,7 @@ pub trait Supplier {
     /// binary32 Real coordinates and up to four interpolated binary32
     /// Real components, in order, with no mask. They are local to each
     /// invocation and never occur in the returned input demands.
-    /// A [screen fragment](Screen::fragment) may also capture scalar
+    /// A [screen fragment](ScreenLayer::Triangles) may also capture scalar
     /// inputs of that screen's paint observation.
     ///
     /// Returns Metal source defining
