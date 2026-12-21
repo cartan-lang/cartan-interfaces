@@ -1817,7 +1817,9 @@ pub struct Screen {
     /// Resolve these on the same snapshot as paint. A host without text
     /// layout must refuse a screen that needs it before evaluating them.
     pub layouts: Vec<TextLayout>,
-    /// A width by height Array of packed Int32 pixels. Site `[0, 0]` is
+    /// The image, or a Tuple of the image and vertices when `fragment`
+    /// is present. The image is a width by height Array of packed Int32
+    /// pixels. Site `[0, 0]` is
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
@@ -1828,6 +1830,16 @@ pub struct Screen {
     /// Supply one mask per layout in the same order with origin [0, 0]
     /// at the lower left and coverage from 0 to 255. Painting has no effect.
     pub paint: BoundExpression,
+    /// Optional triangle pass over the image, in vertex order. Each
+    /// consecutive triple in the bounded rank-one vertex Array forms
+    /// one triangle. Each vertex is a binary32 Product with fields
+    /// `x, y, r, g, b, a` in that order. Positions are normalized from
+    /// the lower left. Clip to the image, interpolate the last four
+    /// components and shade each covered sample at its pixel center.
+    /// The expression binds six Real scalars in the same order, with
+    /// no masks. Blend its straight RGBA result over the destination.
+    /// A host unable to shade the pass must refuse the complete frame.
+    pub fragment: Option<BoundExpression>,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions are supplied. The result is a Struct of Bool,
     /// Int and Real leaves in fixed Structs and Tuples. Read leaves in
@@ -1852,7 +1864,9 @@ pub struct Screen {
 }
 
 /// A display program for a single revision. Its input nodes are scalar
-/// value demands at one settled step. Supply their bits in order as
+/// value demands at one settled step. For a [screen fragment](Screen::fragment),
+/// a Param in [the paint inputs](Screen::paint) takes its value from
+/// that same frame. Supply the bits of all inputs in order as
 /// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
 /// cannot supply a demand or become part of a run.
 #[derive(Clone, Debug)]
@@ -2019,6 +2033,8 @@ pub trait Supplier {
     /// binary32 Real coordinates and up to four interpolated binary32
     /// Real components, in order, with no mask. They are local to each
     /// invocation and never occur in the returned input demands.
+    /// A [screen fragment](Screen::fragment) may also capture scalar
+    /// inputs of that screen's paint observation.
     ///
     /// Returns Metal source defining
     /// `float4 cartan_fragment(float2 xy, float4 v, constant uint* words)`.
