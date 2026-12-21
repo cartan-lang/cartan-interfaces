@@ -1788,7 +1788,13 @@ pub struct TextLayout {
     /// draft on installation. No edit enters the document or simulation.
     /// The reported dimensions describe the visible box. The mask has
     /// twice its height. The lower half holds glyph coverage and the
-    /// upper half holds token and selection codes at corresponding sites.
+    /// upper half holds matching token codes. In order from 0 through
+    /// 9 these are plain, keyword, constant, number, String, comment,
+    /// operator, punctuation, function and type. Add 16 for selection
+    /// and 32 for a caret. A screen has at most one editor. Compatible
+    /// edits retain its draft until removal or close. The editor owns
+    /// gestures beginning in its box. Neither draft nor submission is
+    /// an input to the screen's state transition.
     pub editor: Option<BoundExpression>,
 }
 
@@ -1809,10 +1815,12 @@ pub enum ScreenLayer {
         /// for strictly smaller depth and write on a pass. Other layers
         /// ignore that buffer.
         depth: bool,
-        /// Optional sample expression with six Real inputs. Supply
-        /// normalized pixel-center x and y, then the four interpolated
-        /// components using perspective correction. Without an expression,
-        /// use those components directly as straight RGBA.
+        /// Optional sample expression with the same fields as a vertex,
+        /// bound in field order. For flat geometry supply normalized
+        /// pixel-center x and y. For depth geometry supply homogeneous
+        /// clip position. Use perspective-correct interpolation for the
+        /// vertex attributes. Without an expression, use the interpolated
+        /// color directly as straight RGBA.
         fragment: Option<BoundExpression>,
     },
 }
@@ -2076,16 +2084,14 @@ pub trait Supplier {
         None
     }
 
-    /// Present a color at one covered sample. The expression binds two
-    /// binary32 Real coordinates and up to four interpolated binary32
-    /// Real components, in order, with no mask. They are local to each
-    /// invocation and never occur in the returned input demands.
-    /// A [screen fragment](ScreenLayer::Triangles) may also capture scalar
-    /// inputs of that screen's paint observation.
+    /// Present a color at one covered [mesh sample](ScreenLayer::Triangles).
+    /// The six or eight binary32 Reals are local to each invocation and
+    /// never occur in the returned input demands. The expression may also
+    /// capture scalar inputs of that screen's paint observation.
     ///
     /// Returns Metal source defining
-    /// `float4 cartan_fragment(float2 xy, float4 v, constant uint* words)`.
-    /// Coordinates are normalized from the lower left of the viewport.
+    /// `float4 cartan_fragment(float4 pos, float4 v, constant uint* words)`.
+    /// For flat geometry the last two position components are unused.
     /// The result is straight RGBA. The caller supplies rasterization,
     /// clipping and blending. None means the function cannot run here.
     fn metal_fragment(&self, _expression: &BoundExpression) -> Option<RasterShader> {
