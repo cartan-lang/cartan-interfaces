@@ -1840,10 +1840,12 @@ pub struct ScreenStep {
 }
 
 /// Optional geometry of the content area, in logical display units.
-/// Each pair contains positive integers up to 4096. The preferred initial
-/// size applies on opening. Resizes respect the minimum, maximum and
-/// width-to-height ratio, subject to the host's available space. These
-/// constants never replace the actual backing dimensions passed to paint.
+/// The default requests no settings. The supplier checks that every pair
+/// contains positive integers up to 4096, that the bounds admit the initial
+/// size if given, and that some rectangle with the requested aspect fits
+/// the bounds. The host fits the preferred opening size to that ratio and
+/// respects the bounds on resize, subject to available space. Paint always
+/// receives the actual backing dimensions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScreenWindow {
     pub initial: Option<[u16; 2]>,
@@ -1851,7 +1853,8 @@ pub struct ScreenWindow {
     pub max: Option<[u16; 2]>,
     pub aspect: Option<[u16; 2]>,
     /// Observe a String on the same snapshot and with the same scalar
-    /// inputs as a layout message. Omit to use the host title.
+    /// inputs as a layout message. The host need only update the displayed
+    /// title when the String changes. Omit to use the host title.
     pub title: Option<BoundExpression>,
 }
 
