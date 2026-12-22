@@ -2903,25 +2903,31 @@ pub mod execution {
     use crate::backend::Backend;
     use std::{io, num::NonZeroU64, time::Duration};
 
-    /// Work and transfer estimates for one logical Array, per output site.
-    /// Facts are independent of the Array's name and of the State's contents.
-    #[derive(Clone, Debug)]
-    pub struct StorageCandidate {
-        /// Opaque identity accepted by the provider for this demand group.
-        pub identity: String,
-        /// Bytes written when one element is materialized.
-        pub element_bytes: usize,
-        /// Straight-line scalar arithmetic in the element rule. Each shared
-        /// operation counts once. Array reads exclude address arithmetic
-        /// and the work of filling their source. A conditional, unsupported
-        /// operation, or exceeded analysis budget can leave this unknown.
-        pub operations: Option<usize>,
-        /// Distinct index mappings per output site under the surrounding
-        /// provisional cuts. Dynamic iteration and estimates that exceed
-        /// the analysis budget can leave this unknown.
-        pub evaluations: Option<usize>,
-        /// Whether the provisional plan stores the Array.
+    /// A logical Array whose storage the policy can still choose.
+    #[derive(Clone, Copy, Debug)]
+    pub struct StorageCandidate<'a> {
+        /// Opaque identity within this demand group.
+        pub identity: &'a str,
+        /// Whether the provisional plan stores this Array.
         pub stored: bool,
+    }
+
+    /// Work of a complete placement before emission. All its fills cover
+    /// the same domain. Counts per site sum the straight-line inner bodies
+    /// across those fills, including any duplicated work after fusion.
+    /// Byte counts assume every read hits and describe logical transfers.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct StorageWork {
+        pub stages: usize,
+        pub fills: usize,
+        /// Fills that admit four-site rows under their fast entry's tests.
+        pub rows: usize,
+        /// Numeric evaluations per site, excluding address calculations.
+        pub operations: u64,
+        /// Array bytes read per site.
+        pub read_bytes: u64,
+        /// Array bytes written per site.
+        pub write_bytes: u64,
     }
 
     /// An optional pathway a provider offers before emitting a unit, whose
@@ -2941,13 +2947,15 @@ pub mod execution {
     /// For fixed roots, target and provider namespace each answer is
     /// deterministic.
     pub trait Policy {
-        /// Choose the full identities to store. The first argument is the
-        /// provisional selection in lexical order. The iterator computes
-        /// cost records as the policy requests them.
+        /// Return the full identities to store, each at most once. The
+        /// candidates omit explicitly constrained Arrays. Each call to
+        /// `work` evaluates a complete selection with the same constraints.
+        /// It can require another placement. An invalid selection or work
+        /// the provider cannot characterize yields None.
         fn storage(
             &self,
-            provisional: &[String],
-            candidates: &mut dyn Iterator<Item = StorageCandidate>,
+            candidates: &[StorageCandidate<'_>],
+            work: &mut dyn FnMut(&[String]) -> Option<StorageWork>,
         ) -> Vec<String>;
 
         /// Choose the offered emission choices to take, by name. The offers
