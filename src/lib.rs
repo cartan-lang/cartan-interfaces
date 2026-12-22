@@ -3507,9 +3507,9 @@ pub mod execution {
         /// against the limit then in force.
         fn limit_memory(&self, account: &Self::Account, bytes: u64);
 
-        /// Reclaim, between attempts, the code the device set aside when
-        /// code was released, so that preparation is admitted again. It
-        /// needs no plan, snapshot or attempt and gives no receipt. Neither
+        /// Between attempts, release preparations held only by the cache
+        /// and reclaim the code the device set aside on release. This needs
+        /// no plan, snapshot or attempt and gives no receipt. Neither
         /// preparing nor dropping anything compacts.
         ///
         /// It first checks that `account` is its own, before consulting a
@@ -3554,12 +3554,14 @@ pub mod execution {
         ///
         /// Gap: preparing no code at all for an arm that inputs never select.
         ///
-        /// Before preparing code anew on its device, the engine releases what
-        /// is due, first any preparation that only its cache holds, and
-        /// counts the live prepared code: what surviving plans and attempts
-        /// hold and what it chose for this plan. A unit with host code is not
-        /// counted. Where the device holds more released code than live code,
-        /// it refuses with [`PrepareError::MaintenanceRequired`].
+        /// Before preparing new device code, the engine may keep a bounded
+        /// number of recent preparations held only by the active artifact
+        /// cache. These retain no input or output values. It releases the
+        /// rest and counts the preparations held by the cache, live plans
+        /// and attempts, including the plan under construction, once each.
+        /// Host code is excluded. Where the device holds more released
+        /// code than live code, preparation refuses with
+        /// [`PrepareError::MaintenanceRequired`].
         fn prepare(
             &self,
             graph: &dyn Provider,
