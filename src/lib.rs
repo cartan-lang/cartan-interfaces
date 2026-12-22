@@ -2915,19 +2915,16 @@ pub mod execution {
     /// Work of a complete placement before emission. All its fills cover
     /// the same domain. Counts per site sum the straight-line inner bodies
     /// across those fills, including any duplicated work after fusion.
-    /// Byte counts assume every read hits and describe logical transfers.
+    /// Assume the offered fast entries and grouped execution are taken,
+    /// their guards hold and all reads hit. Actual extents can be unknown.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct StorageWork {
-        pub stages: usize,
-        pub fills: usize,
-        /// Fills that admit four-site rows under their fast entry's tests.
-        pub rows: usize,
+        /// Every fill admits processing adjacent sites together.
+        pub grouped: bool,
         /// Numeric evaluations per site, excluding address calculations.
         pub operations: u64,
-        /// Array bytes read per site.
-        pub read_bytes: u64,
-        /// Array bytes written per site.
-        pub write_bytes: u64,
+        /// Logical Array bytes read and written per site, including scratch.
+        pub bytes: u64,
     }
 
     /// An optional pathway a provider offers before emitting a unit, whose
@@ -2950,8 +2947,9 @@ pub mod execution {
         /// Return the full identities to store, each at most once. The
         /// candidates omit explicitly constrained Arrays. Each call to
         /// `work` evaluates a complete selection with the same constraints.
-        /// It can require another placement. An invalid selection or work
-        /// the provider cannot characterize yields None.
+        /// The answer is deterministic and can require another placement.
+        /// Unknown work yields None. Invalid identities also yield None
+        /// when probed and are errors if returned as the final selection.
         fn storage(
             &self,
             candidates: &[StorageCandidate<'_>],
