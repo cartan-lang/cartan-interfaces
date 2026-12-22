@@ -2975,14 +2975,13 @@ pub mod execution {
     /// nothing.
     ///
     /// Two providers whose scopes and emission options are equal give the
-    /// same artifact for the same roots and target. An engine therefore
-    /// caches each artifact by those four, the roots in order, and asks a
-    /// provider for it once each time it caches it. Preparations share the
-    /// cached artifact: a surviving preparation needs neither a lookup nor
-    /// preparing again, and releasing only its code on the device keeps the
-    /// artifact and its code, from which a new preparation is made without
-    /// asking again. Only evicting the artifact lets the engine ask again,
-    /// and a refusal is not cached as an artifact.
+    /// same artifact for the same roots and target. An engine caches by
+    /// those four, with roots in order. A later scope can also use the
+    /// artifact when [`Self::preserves`] holds. The engine asks once per
+    /// cached artifact. It can reuse a surviving preparation directly or
+    /// prepare again from the cached code after releasing device code.
+    /// Eviction permits another request. A refusal is never cached as an
+    /// artifact.
     pub trait Provider {
         /// A device-resident implementation of a conditional update, when
         /// the supplier can realize the checked transition on this target
@@ -3020,7 +3019,7 @@ pub mod execution {
         /// Whether every root of `earlier` still names the same computation
         /// with the same inputs, kinds and updates. Equality suffices. A
         /// provider supporting registration also recognizes the scopes it
-        /// extended, including those before intervening registrations.
+        /// extended while their roots and held values remain available.
         ///
         /// At the same target and emission options an engine may carry
         /// successful artifacts and preparations forward on this proof.
