@@ -3013,11 +3013,22 @@ pub mod execution {
         /// description are unchanged, as when only an operator or a constant
         /// changes.
         ///
-        /// Decide: how the scope covers expressions registered in the
-        /// program. Registration keeps every root's meaning, but providers
-        /// of the same source can register different expressions, which can
-        /// take the same identities.
+        /// Include the registration history. Independent extensions of the
+        /// same source may assign one number to different expressions.
         fn scope(&self) -> [u8; 32];
+
+        /// Whether every root of `earlier` still names the same computation
+        /// with the same inputs, kinds and updates. Equality suffices. A
+        /// provider supporting registration also recognizes the scopes it
+        /// extended, including those before intervening registrations.
+        ///
+        /// At the same target and emission options an engine may carry
+        /// successful artifacts and preparations forward on this proof.
+        /// They must remain valid for the same ordered roots, including
+        /// guarded updates. New requests and pins use the current scope.
+        fn preserves(&self, earlier: &[u8; 32]) -> bool {
+            self.scope() == *earlier
+        }
 
         /// The identity of the other choices that shape an artifact: the
         /// numerical profile, and any accepted choice on the language's side
@@ -3545,10 +3556,10 @@ pub mod execution {
         /// and prepare it, without allocating run storage. Admission looks
         /// only at the roots' identities, the program's declared facts and
         /// the entry's metadata. The engine asks `graph` for each artifact
-        /// once while it stays cached, by the provider's scope and emission
-        /// options, the target and the roots, as [`Provider`] states; a
-        /// procedure owns the code prepared for it. A forced pin that does
-        /// not apply refuses the demand, and no work is issued.
+        /// once while it stays cached, including across extensions that
+        /// [`Provider::preserves`] permits. A procedure owns the code
+        /// prepared for it. A forced pin that does not apply refuses the
+        /// demand before the engine issues any work.
         ///
         /// This is the only call that asks the provider: [`Engine::execute`]
         /// and [`Engine::resume`] run what it prepared. Admission checks each
