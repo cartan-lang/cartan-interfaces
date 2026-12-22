@@ -1774,15 +1774,21 @@ pub struct BoundExpression {
 
 /// One CPU text layout required by a screen. All expressions take the
 /// same dimensions, private fields and optional paint time as the
-/// image, without masks. The host measures and rasterizes the String
-/// in its system font. Equal inputs can share a result while the font
-/// environment stays fixed.
+/// image, without masks. The host measures and rasterizes the String.
+/// Equal inputs can share a result while the font environment stays fixed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLayout {
     /// The String to lay out. Newlines separate rows, first at the top.
+    /// Within a label row, paired `$` delimit inline LaTeX math on the
+    /// text baseline. In the decoded String `\$` denotes a literal dollar.
+    /// An unmatched delimiter fails layout. Editor text is always literal.
     pub message: BoundExpression,
     /// A positive Int font size in backing pixels.
     pub size: BoundExpression,
+    /// Optional String naming an installed face for the label's prose.
+    /// Omission selects the system default. An unavailable explicit face
+    /// fails layout. Math uses an installed math font. Absent for editors.
+    pub face: Option<BoundExpression>,
     /// For the screen's optional editor, four Ints giving left, bottom,
     /// width and height in backing pixels. The message seeds the private
     /// draft on installation. No edit enters the document or simulation.
