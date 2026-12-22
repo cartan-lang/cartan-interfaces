@@ -2019,11 +2019,14 @@ pub trait Supplier {
     }
 
     /// The document's optional terminal output, independent of its screen.
-    /// A read observes one String at the current snapshot. Supply two
-    /// positive Int scalars, the available columns and rows in terminal
-    /// cells, and no masks. The dimensions belong only to this observation.
-    /// The host presents plain text, with line feeds separating rows, and
-    /// keeps control characters inert. Reading delivers no input.
+    /// Supply two positive Int scalars, the available columns and rows,
+    /// and no masks. A read observes a bounded rank-two Array with the
+    /// ordered Product fiber `(glyph: Int, fg: Int, bg: Int)`. The first
+    /// axis runs right and the second up from the lower left. Clip to the
+    /// available cells. The glyph is a Unicode scalar, with zero for a
+    /// blank. Control characters are inert. Colors are packed `0xRRGGBB`,
+    /// with values outside that range selecting the host default.
+    /// The dimensions are private to this read. Reading delivers no input.
     fn terminal(&self) -> Option<&BoundExpression> {
         None
     }
