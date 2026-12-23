@@ -1920,8 +1920,12 @@ pub struct Screen {
     /// It supplies either a digit from 0 through 9 with both key flags
     /// clear, or digit −1 with exactly one key flag set. Finally supply
     /// the event time (Real) in seconds on the paint clock at input.
-    /// Accept the entire new private Struct only on success. A transition
-    /// never advances science or changes the contents of a checkpoint.
+    /// The result is a Tuple of two Structs. The first has the shape of
+    /// the private State. The second names root Data declarations and
+    /// gives their proposed Bool values. Either Struct may be empty.
+    /// Both read the same snapshot. The host accepts them together, after
+    /// any changed Data have been published to the originating document.
+    /// Evaluation itself never edits source or advances science.
     pub next: Option<BoundExpression>,
 }
 
