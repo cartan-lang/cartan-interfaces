@@ -1925,7 +1925,7 @@ pub struct Screen {
     pub next: Option<BoundExpression>,
 }
 
-/// Where the host will present a packed pixel Array.
+/// Where the host will present a packed pixel Array or a mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RasterTarget {
     /// A WebGPU render pipeline.
@@ -2137,12 +2137,19 @@ pub trait Supplier {
     /// never occur in the returned input demands. The expression may also
     /// capture scalar inputs of that screen's paint observation.
     ///
-    /// Returns Metal source defining
+    /// Metal defines
     /// `float4 cartan_fragment(float4 pos, float4 v, constant uint* words)`.
+    /// WGSL defines `fn cartan_fragment(pos: vec4f, v: vec4f) -> vec4f`.
+    /// The WGSL host supplies `fn cartan_word(i: u32) -> u32` for the
+    /// same zero-based sequence of [input words](RasterShader).
     /// For flat geometry the last two position components are unused.
     /// The result is straight RGBA. The caller supplies rasterization,
     /// clipping and blending. None means the function cannot run here.
-    fn metal_fragment(&self, _expression: &BoundExpression) -> Option<RasterShader> {
+    fn fragment(
+        &self,
+        _expression: &BoundExpression,
+        _target: RasterTarget,
+    ) -> Option<RasterShader> {
         None
     }
 
