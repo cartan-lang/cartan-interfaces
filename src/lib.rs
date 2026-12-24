@@ -1767,7 +1767,7 @@ pub enum ScalarKind {
     Real,
 }
 
-/// An expression with inputs local to one observation. Bind its scalars
+/// An expression with inputs local to one observation. Bind its leaves
 /// in Tuple order and its masks in order with [`execution::Binding::Fresh`]
 /// at [`Node::Param`] on the observing snapshot. These identifiers are
 /// distinct from each other and all declared Params. They have no default,
@@ -1776,6 +1776,7 @@ pub enum ScalarKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundExpression {
     pub expression: Expression,
+    /// Bool, Int, Real or String. A String carries its current encoded length.
     pub scalars: Vec<ParamId>,
     /// Independent rank-two Int Arrays with bounded axes.
     pub masks: Vec<ParamId>,
@@ -1802,8 +1803,9 @@ pub struct TextLayout {
     /// font. Absent for editors.
     pub face: Option<BoundExpression>,
     /// For the screen's optional editor, four Ints giving left, bottom,
-    /// width and height in backing pixels. The message seeds the private
-    /// draft on installation. No edit enters the document or simulation.
+    /// width and height in backing pixels. With [`Screen::editor_state`],
+    /// the message gives the current text. Otherwise it seeds a private
+    /// draft on installation.
     /// The reported dimensions describe the visible box. The mask has
     /// twice its height. The lower half holds glyph coverage and the
     /// upper half holds matching token codes. In order from 0 through
@@ -1811,8 +1813,8 @@ pub struct TextLayout {
     /// operator, punctuation, function and type. Add 16 for selection
     /// and 32 for a caret. A screen has at most one editor. Compatible
     /// edits retain its draft until removal or close. The editor owns
-    /// gestures beginning in its box. Neither draft nor submission is
-    /// an input to the screen's state transition.
+    /// gestures beginning in its box. Only an associated State field
+    /// supplies proposed edits to the handler.
     pub editor: Option<BoundExpression>,
 }
 
@@ -1843,6 +1845,18 @@ pub enum ScreenLayer {
     },
 }
 
+/// A fixed product of Bool, Int, Real and String leaves. Read all roots
+/// together with the same private inputs. Reconstruct the product in
+/// depth-first [`Content`] order. If there are numerical or Bool leaves,
+/// the first root is their Tuple. Each String leaf has one further root
+/// in encounter order. An empty product needs no roots.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenFields {
+    pub kind: KindRef,
+    pub inputs: Vec<ParamId>,
+    pub roots: Vec<Expression>,
+}
+
 /// One periodic transition of the screen's private State. Both expressions
 /// take only the dimensions and private values in the order of [`Screen`].
 /// They observe a settled science snapshot without advancing it.
@@ -1854,7 +1868,7 @@ pub struct ScreenStep {
     pub guard: Option<BoundExpression>,
     /// The entire next private Struct, computed from one pre-step snapshot.
     /// Publish it atomically, independently of input and painting.
-    pub next: BoundExpression,
+    pub next: ScreenFields,
 }
 
 /// Optional geometry of the content area, in logical display units.
@@ -1913,9 +1927,13 @@ pub struct Screen {
     pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions are supplied. The result is a Struct of Bool,
-    /// Int and Real leaves in fixed Structs and Tuples. Read leaves in
+    /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
-    pub initial: Option<BoundExpression>,
+    pub initial: Option<ScreenFields>,
+    /// Name of the private Struct supplying the editor's text (String),
+    /// anchor and caret (Int UTF-8 byte offsets). The host proposes a
+    /// replacement on input. Only the accepted transition changes it.
+    pub editor_state: Option<String>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
@@ -1923,19 +1941,22 @@ pub struct Screen {
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), digit (Int), erase and enter (Bool). A pointer event
-    /// has one pointer flag set, digit −1 and both key flags clear.
+    /// (Bool), digit (Int), erase, enter and command (Bool). A pointer
+    /// event has one pointer flag set, digit −1 and no key flags.
     /// A key press has position [0, 0] and all pointer flags clear.
-    /// It supplies either a digit from 0 through 9 with both key flags
-    /// clear, or digit −1 with exactly one key flag set. Finally supply
-    /// the event time (Real) in seconds on the paint clock at input.
+    /// It supplies either a digit from 0 through 9 with all key flags
+    /// clear, or digit −1 with erase or enter set. Command modifies
+    /// enter. An editor operation alone has no key flags and digit −1.
+    /// Supply the event time (Real) in seconds on the paint clock at input.
+    /// When `editor_state` is present, append the proposed text, anchor
+    /// and caret in that order, unchanged for an unrelated event.
     /// The result is a Tuple of two Structs. The first has the shape of
     /// the private State. The second names root Data declarations and
-    /// gives their proposed Bool values. Either Struct may be empty.
+    /// gives their proposed Bool or String values. Either Struct may be empty.
     /// Both read the same snapshot. The host accepts them together, after
     /// any changed Data have been published to the originating document.
     /// Evaluation itself never edits source or advances science.
-    pub next: Option<BoundExpression>,
+    pub next: Option<ScreenFields>,
 }
 
 /// Where the host will present a packed pixel Array or a mesh.
