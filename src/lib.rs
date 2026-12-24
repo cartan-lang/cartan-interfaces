@@ -522,7 +522,8 @@ pub enum RepresentationForm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StateId(pub u32);
 
-/// A declared Param takes its given or default value at initialization.
+/// A declared input takes its given or default value at initialization.
+/// Both ordinary Params and [document Data](Program::data) use this port.
 /// A session may bind it again between attempts at the same State step.
 /// An observation can also take private inputs, identified separately
 /// from declarations. Each binding is immutable throughout its attempt.
@@ -544,7 +545,7 @@ pub struct UpdateId(pub u32);
 
 /// A program dependency node with a value at each step.
 ///
-/// States and Params are identified by name. Distinct declarations retain
+/// States, Params and Data are identified by name. Distinct declarations retain
 /// separate identities and histories even when their definitions are
 /// identical. Derived values are identified by computation: bindings with
 /// identical computations share one node. Unnamed derived values have the
@@ -558,7 +559,7 @@ pub struct UpdateId(pub u32);
 pub enum Node {
     /// State owned by the run and written by update blocks.
     State(StateId),
-    /// A parameter set externally and never written by an update.
+    /// A live input bound between attempts and never written by an update.
     Param(ParamId),
     /// A pure function of States, Params and other derived values. It is
     /// never assigned; once computed, its value may be bound as a unit input.
@@ -699,6 +700,12 @@ pub struct Program {
     /// Unique kind definitions used by declarations and registered expressions.
     pub kinds: Kinds,
     pub declared: Vec<Declared>,
+    /// Declared input ports owned by the document, one per Data declaration.
+    /// Each reads a live Bool, even if its initial literal matches another
+    /// declaration. The document supplies its value on load and restart.
+    /// Data is excluded from Param assignments and checkpoint Param values.
+    /// A screen gesture can propose new values together in [`Screen::next`].
+    pub data: Vec<ParamId>,
     /// The document's live zones expression, when configured.
     pub zones: Option<RunZones>,
     /// Update blocks in source order, which does not prescribe execution
