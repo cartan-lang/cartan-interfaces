@@ -1803,18 +1803,15 @@ pub struct TextLayout {
     /// font. Absent for editors.
     pub face: Option<BoundExpression>,
     /// For the screen's optional editor, four Ints giving left, bottom,
-    /// width and height in backing pixels. With [`Screen::editor_state`],
-    /// the message gives the current text. Otherwise it seeds a private
-    /// draft on installation.
+    /// width and height in backing pixels. The message is the current
+    /// text from [`Screen::editor_state`].
     /// The reported dimensions describe the visible box. The mask has
     /// twice its height. The lower half holds glyph coverage and the
     /// upper half holds matching token codes. In order from 0 through
     /// 9 these are plain, keyword, constant, number, String, comment,
     /// operator, punctuation, function and type. Add 16 for selection
-    /// and 32 for a caret. A screen has at most one editor. Compatible
-    /// edits retain its draft until removal or close. The editor owns
-    /// gestures beginning in its box. Only an associated State field
-    /// supplies proposed edits to the handler.
+    /// and 32 for a caret. A screen has at most one editor. The handler
+    /// decides which proposed edits to accept.
     pub editor: Option<BoundExpression>,
 }
 
@@ -1930,10 +1927,11 @@ pub struct Screen {
     /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<ScreenFields>,
-    /// Name of the private Struct supplying the editor's text (String),
-    /// anchor and caret (Int UTF-8 byte offsets). The host proposes a
-    /// replacement on input. Only the accepted transition changes it.
-    pub editor_state: Option<String>,
+    /// Zero-based index in the private leaves, excluding dimensions, of
+    /// the editor's text (String). Its anchor and caret (Int UTF-8 byte
+    /// offsets) immediately follow it. Only an accepted transition changes
+    /// the field. Present exactly when a layout requests an editor.
+    pub editor_state: Option<usize>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
