@@ -1822,11 +1822,16 @@ pub struct TextLayout {
 pub enum ScreenLayer {
     /// A packed image covering the entire backing.
     Pixels,
-    /// Consecutive triples in a bounded rank-one Array of binary32
-    /// Products. With depth disabled, fields are x, y, r, g, b, a.
-    /// Positions are normalized from the lower left. With depth enabled,
-    /// fields are x, y, z, w, r, g, b, a in homogeneous clip coordinates.
-    /// Clip to -w through w in x and y and zero through w in z.
+    /// One triangle per site of an Array of any rank. All axes are
+    /// Closed or Periodic. Draw in [site order](Layout::Array).
+    /// The element is a Product of three vertices of the same kind,
+    /// taken in declaration order. Corner names are immaterial.
+    ///
+    /// Each vertex is a Product of binary32 fields. With depth disabled
+    /// these are x, y, r, g, b, a, with positions normalized from the
+    /// lower left. With depth enabled they are x, y, z, w, r, g, b, a
+    /// in homogeneous clip coordinates. Clip to -w through w in x and y
+    /// and zero through w in z.
     Triangles {
         /// Depth passes in one frame share a buffer cleared to 1, test
         /// for strictly smaller depth and write on a pass. Other layers
