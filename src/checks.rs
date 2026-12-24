@@ -2237,7 +2237,7 @@ impl HostCode {
         for (&slot, &length) in reads.iter().zip(uses) {
             let shape = [ShapeEntry::Runtime(length)];
             let input = unit.inputs.iter().any(|port| {
-                matches!(port.node, Node::Derived(_))
+                matches!(port.node, Node::Param(_) | Node::Derived(_))
                     && port.planes == [slot]
                     && port.shape == shape
                     && port.assumes.is_empty()

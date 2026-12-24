@@ -2228,6 +2228,7 @@ mod host {
                 capacity: Capacity(shape),
             }));
         }
+        unit.inputs[0].node = Node::Param(ParamId(0));
         let output = Slot(2);
         unit.outputs.push(OutputPort {
             demand: Demand::Value(Node::Derived(DerivedId(2))),

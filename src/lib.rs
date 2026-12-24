@@ -701,8 +701,8 @@ pub struct Program {
     pub kinds: Kinds,
     pub declared: Vec<Declared>,
     /// Declared input ports owned by the document, one per Data declaration.
-    /// Each reads a live Bool, even if its initial literal matches another
-    /// declaration. The document supplies its value on load and restart.
+    /// Each reads a live Bool or String, even when two declarations start
+    /// with the same literal. The document supplies the value on load and restart.
     /// Data is excluded from Param assignments and checkpoint Param values.
     /// A screen gesture can propose new values together in [`Screen::next`].
     pub data: Vec<ParamId>,
@@ -1331,7 +1331,9 @@ pub enum HostStage {
 /// The runtime uses its ordinary unit cache, value ownership and publication.
 /// Outputs satisfy distinct Derived value demands; one computation identity
 /// cannot have two result ports. Distinct demands may share unchanged result
-/// storage and shape. String Params and States are outside this artifact contract.
+/// storage and shape. A String Data port binds UTF-8 bytes and their encoded
+/// length together. Its default selects a literal producer. A replacement
+/// may change the length without changing the artifact.
 ///
 /// Encoded-length overflow is Runtime-detected storage shortage ([`Stop::Shortage`]);
 /// no fill or result publication follows it.
