@@ -251,6 +251,10 @@ pub enum Kind {
         element: FiberRef,
         axes: Vec<AxisKind>,
     },
+    /// An Optional Array known to be absent, whose declaration gives only
+    /// an element and rank. There is no present producer to settle the axis
+    /// forms. Like [`Kind::None`], it needs only an empty [`Layout::Group`].
+    AbsentArray { element: FiberRef, rank: usize },
     /// A value of the inner kind or absence. Directly nested Optionals are
     /// excluded: repeated absence has the same meaning as a single absence.
     Optional(KindRef),
@@ -491,7 +495,7 @@ pub enum Representation {
 /// down.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepresentationForm {
-    /// An empty [`Layout::Group`] for [`Kind::None`].
+    /// An empty [`Layout::Group`] for [`Kind::None`] or [`Kind::AbsentArray`].
     EmptyGroup,
     /// [`Layout::Utf8`].
     String,
@@ -872,6 +876,8 @@ pub enum Storage {
     Output(Need),
     /// A result plane sharing an unchanged input plane's storage. A whole
     /// input value returned unchanged is represented by `Selection`.
+    /// Distinct aliases may repeat one read-only UTF-8 input in a result
+    /// when each uses that input's encoded length.
     Alias(Slot),
     /// Storage private to one execution of the unit, with no external
     /// identity.
@@ -1632,7 +1638,8 @@ pub enum Defect {
     UnknownInput(PortRef),
     /// A capacity uses presence, which is not an element count.
     CapacityNotACount(Slot),
-    /// Two planes of one value are given the same storage.
+    /// Two planes of one value repeat a slot or share storage outside
+    /// the read-only UTF-8 case in [`Storage::Alias`].
     PlaneRepeated {
         port: PortRef,
         plane: Plane,
@@ -1679,9 +1686,10 @@ pub enum Refusal {
 /// compatible layout, one shape value per shape field and one slot per plane.
 /// Selections use compatible input kinds with identical layouts.
 ///
-/// Each value's planes use distinct storage, and each plane fits within its
-/// storage element size. Capacities contain no presence fields. Stages cannot
-/// write inputs or aliases; aliases reference inputs.
+/// Each value's planes use distinct slots and fit their storage element
+/// sizes. Only the UTF-8 aliases in [`Storage::Alias`] can share storage
+/// within one value. Capacities contain no presence fields. Stages cannot
+/// write inputs or aliases. Aliases reference inputs.
 ///
 /// Shape values have at most one producer and are consumed only after that
 /// producer. A stage writing part of a result declares the shape values
@@ -3352,6 +3360,13 @@ pub mod execution {
         /// advance, the receipt may omit launch history for that advance.
         fn visit_launches(&self, visit: &mut dyn FnMut(u32));
 
+        /// For an eligible initialization or observation, visit the shape
+        /// measurements consumed by the attempt, including reused values.
+        /// The unit index in the procedure scopes the shape reference.
+        /// A fact with conflicting measurements is omitted. Advances span
+        /// distinct snapshots and report no single set of shape values.
+        fn visit_measurements(&self, visit: &mut dyn FnMut(usize, c::ShapeRef, &c::ShapeValue));
+
         /// The attempt as JSON: its procedure, the arm each decision
         /// selected, what it issued and retired, every fault its device
         /// reported with its scope, and its counters.
@@ -3754,8 +3769,9 @@ impl Datum {
 /// Gap: paged Array payloads and direct device-backed rendering.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
-    /// The value of [`Kind::None`] or an absent [`Kind::Optional`]. A Sum
-    /// with a declared `None` payload carries this as its payload content.
+    /// The value of [`Kind::None`], [`Kind::AbsentArray`] or an absent
+    /// [`Kind::Optional`]. A Sum with a declared `None` payload carries
+    /// this as its payload content.
     Absent,
     /// An Optional whose payload is present, retaining nested presence.
     Present(Box<Content>),

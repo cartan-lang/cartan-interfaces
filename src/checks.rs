@@ -81,9 +81,12 @@ impl Kinds {
             Kind::Struct(members) => members.iter().map(|(_, kind)| *kind).collect(),
             Kind::Tuple(positions) => positions.clone(),
             Kind::Sum(variants) => variants.iter().filter_map(|(_, kind)| *kind).collect(),
-            Kind::None | Kind::String | Kind::Range(_) | Kind::Fiber(_) | Kind::Array { .. } => {
-                Vec::new()
-            }
+            Kind::None
+            | Kind::String
+            | Kind::Range(_)
+            | Kind::Fiber(_)
+            | Kind::Array { .. }
+            | Kind::AbsentArray { .. } => Vec::new(),
         }
     }
 
@@ -123,7 +126,10 @@ impl Kinds {
         let mut seen = HashSet::new();
         for (index, kind) in self.kinds.iter().enumerate() {
             let at = KindRef(index as u32);
-            if let Kind::Fiber(names) | Kind::Array { element: names, .. } = kind {
+            if let Kind::Fiber(names)
+            | Kind::Array { element: names, .. }
+            | Kind::AbsentArray { element: names, .. } = kind
+            {
                 if names.0 as usize >= self.fibers.len() {
                     let names = *names;
                     return Err(KindDefect::UnknownFiber { at, names });
@@ -135,7 +141,10 @@ impl Kinds {
                 }
             }
             if let Kind::Optional(inner) = kind {
-                if matches!(self.kinds[inner.0 as usize], Kind::Optional(_)) {
+                if matches!(
+                    self.kinds[inner.0 as usize],
+                    Kind::Optional(_) | Kind::AbsentArray { .. }
+                ) {
                     return Err(KindDefect::NestedOptional { at });
                 }
             }
@@ -222,7 +231,7 @@ impl Kinds {
                     .try_fold(0u64, |sum, kind| sum.checked_add(counts[kind.0 as usize]?))
             };
             let count = match kind {
-                Kind::None | Kind::Fiber(_) | Kind::Range(_) => Some(0),
+                Kind::None | Kind::AbsentArray { .. } | Kind::Fiber(_) | Kind::Range(_) => Some(0),
                 Kind::String | Kind::Array { .. } => Some(1),
                 Kind::Optional(_) => members(&counts).and_then(|inner| inner.checked_add(1)),
                 Kind::Struct(_) | Kind::Tuple(_) | Kind::Sum(_) => members(&counts),
@@ -267,7 +276,8 @@ impl Kinds {
                     self.push_shape_fields(member, counts, fields);
                 }
             }
-            Some(Kind::None | Kind::Fiber(_) | Kind::Range(_)) | None => {}
+            Some(Kind::None | Kind::AbsentArray { .. } | Kind::Fiber(_) | Kind::Range(_))
+            | None => {}
         }
     }
 
@@ -305,6 +315,13 @@ impl Kinds {
                     axes: theirs,
                 },
             ) => axes == theirs && self.same_fiber(*a, other, *b, known),
+            (
+                Kind::AbsentArray { element: a, rank },
+                Kind::AbsentArray {
+                    element: b,
+                    rank: theirs,
+                },
+            ) => rank == theirs && self.same_fiber(*a, other, *b, known),
             (Kind::Optional(_), Kind::Optional(_)) | (Kind::Tuple(_), Kind::Tuple(_)) => true,
             (Kind::Struct(a), Kind::Struct(b)) => names(a) == names(b),
             (Kind::Sum(a), Kind::Sum(b)) => head(a) == head(b),
@@ -393,6 +410,9 @@ impl Kinds {
     pub fn notation(&self, kind: KindRef) -> String {
         match self.get(kind) {
             Some(Kind::None) => "None".into(),
+            Some(Kind::AbsentArray { element, rank }) => {
+                format!("Array<{}, {rank}>|None", self.fiber_notation(*element))
+            }
             Some(Kind::String) => "String".into(),
             Some(Kind::Range(form)) => format!("Range<{}>", form.notation()),
             Some(Kind::Fiber(fiber)) => self.fiber_notation(*fiber),
@@ -948,7 +968,7 @@ impl Representation {
                 _ => RepresentationForm::Unknown,
             },
             Representation::Kind(kind) => match kinds.get(kind) {
-                Some(Kind::None) => RepresentationForm::EmptyGroup,
+                Some(Kind::None | Kind::AbsentArray { .. }) => RepresentationForm::EmptyGroup,
                 Some(Kind::String) => RepresentationForm::String,
                 Some(Kind::Range(form)) => {
                     RepresentationForm::Alike(Representation::Endpoint, form.endpoint_count())
@@ -1647,6 +1667,7 @@ impl Unit {
         // Track slot shape dependencies and result shape fields.
         let mut governs: Vec<Vec<ShapeRef>> = vec![Vec::new(); self.storage.len()];
         let mut owed: Vec<ShapeRef> = Vec::new();
+        let mut text_inputs = HashMap::new();
 
         let inputs = self.inputs.iter().enumerate().map(|(index, port)| Stated {
             at: PortRef::Input(index as u32),
@@ -1686,7 +1707,8 @@ impl Unit {
             {
                 return Err(mismatch);
             }
-            for (field, entry) in self.kinds.shape_fields(port.kind).iter().zip(port.shape) {
+            let fields = self.kinds.shape_fields(port.kind);
+            for (field, entry) in fields.iter().zip(port.shape) {
                 exists(entry)?;
                 let fits = match entry {
                     ShapeEntry::Fixed(value) => value.is(*field),
@@ -1697,8 +1719,24 @@ impl Unit {
                 }
             }
 
+            // Collect each plane's shape dependencies.
+            let mut governed = Governed {
+                layouts: &self.layouts,
+                measures: &measures,
+                shape: &port.shape,
+                over: vec![None; port.planes.len()],
+                absent_planes: vec![false; port.planes.len()],
+                absent_facts: vec![false; port.shape.len()],
+            };
+            governed
+                .walk(port.layout, 0, 0, &mut Vec::new(), false)
+                .map_err(|plane| Defect::PlaneSharedAcrossParts {
+                    port: at,
+                    plane: Plane(plane),
+                })?;
+
             // Check each plane's storage role, exclusivity and element size.
-            let mut used: Vec<Slot> = Vec::new();
+            let mut used = Vec::new();
             for (plane, slot) in port.planes.iter().enumerate() {
                 let stated = storage(*slot)?;
                 let right_sort = match stated {
@@ -1719,14 +1757,27 @@ impl Unit {
                 else {
                     return Err(Defect::AliasOfNonInput(*slot));
                 };
+                let share = match governed.over[plane].as_deref() {
+                    Some([i]) if fields[*i] == ShapeField::EncodedLength => {
+                        let length = &port.shape[*i];
+                        if input {
+                            text_inputs.insert(backing, length);
+                        }
+                        matches!(stated, Storage::Alias(_))
+                            && text_inputs.get(&backing) == Some(&length)
+                    }
+                    _ => false,
+                };
                 let plane = plane as u32;
-                if used.contains(&backing) {
+                if used.iter().any(|&(prior, base, allowed)| {
+                    prior == *slot || (backing == base && !(share && allowed))
+                }) {
                     return Err(Defect::PlaneRepeated {
                         port: at,
                         plane: Plane(plane),
                     });
                 }
-                used.push(backing);
+                used.push((*slot, backing, share));
                 if measures.spans[layout][plane as usize].1 > need.element_bytes {
                     return Err(Defect::OutsideElement {
                         port: at,
@@ -1735,21 +1786,6 @@ impl Unit {
                 }
             }
 
-            // Collect each plane's shape dependencies.
-            let mut governed = Governed {
-                layouts: &self.layouts,
-                measures: &measures,
-                shape: &port.shape,
-                over: vec![None; port.planes.len()],
-                absent_planes: vec![false; port.planes.len()],
-                absent_facts: vec![false; port.shape.len()],
-            };
-            governed
-                .walk(port.layout, 0, 0, &mut Vec::new(), false)
-                .map_err(|plane| Defect::PlaneSharedAcrossParts {
-                    port: at,
-                    plane: Plane(plane),
-                })?;
             let runtime = |fact: usize| runtime_shape(&port.shape[fact]);
             if input {
                 for field in (0..port.shape.len()).filter_map(runtime) {

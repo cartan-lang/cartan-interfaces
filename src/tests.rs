@@ -366,6 +366,41 @@ mod layout {
     }
 
     #[test]
+    fn an_absent_array_keeps_its_element_and_rank_without_a_domain() {
+        let mut kinds = Kinds::default();
+        let element = kinds.fiber(Fiber::Int);
+        let rank = u32::MAX as usize;
+        let value = kinds.define(Kind::AbsentArray { element, rank });
+        let shorter = kinds.define(Kind::AbsentArray { element, rank: 1 });
+        let mut other = Kinds::default();
+        let real = other.fiber(Fiber::Real);
+        let int = other.fiber(Fiber::Int);
+        let different = other.define(Kind::AbsentArray {
+            element: real,
+            rank,
+        });
+        let same = other.define(Kind::AbsentArray { element: int, rank });
+        assert_eq!(kinds.check(), Ok(()));
+        assert!(kinds.same(value, &other, same));
+        assert!(!kinds.same(value, &other, different));
+        assert!(!kinds.same(value, &kinds, shorter));
+        assert_eq!(kinds.notation(value), "Array<Int, 4294967295>|None");
+        assert_eq!(kinds.scalar_counts()[value.0 as usize], Some(0));
+        assert!(kinds.shape_fields(value).is_empty());
+        let mut layouts = Layouts::default();
+        let empty = layouts.define(Layout::Group(vec![]));
+        assert!(layouts.fits(empty, &kinds, value));
+        let at = kinds.define(Kind::Optional(value));
+        assert_eq!(kinds.check(), Err(KindDefect::NestedOptional { at }));
+        let names = FiberRef(2);
+        let at = other.define(Kind::AbsentArray {
+            element: names,
+            rank,
+        });
+        assert_eq!(other.check(), Err(KindDefect::UnknownFiber { at, names }));
+    }
+
+    #[test]
     fn range_forms_keep_endpoint_width_and_compose_as_tuple_members() {
         let mut kinds = Kinds::default();
         let mut layouts = Layouts::default();
@@ -1243,6 +1278,45 @@ mod unit {
         let mut short = particles(apart, vec![out(8), out(4)]);
         short.outputs[0].planes.pop();
         assert_eq!(short.check().defect(), mismatch);
+    }
+
+    #[test]
+    fn only_distinct_aliases_of_the_same_string_can_share_a_result() {
+        let aliases = |mut t: Tables, (kind, layout), field, bytes| {
+            let pair = t.kinds.define(Kind::Tuple(vec![kind, kind]));
+            let both = t
+                .layouts
+                .define(Layout::Group(vec![part(layout, 0, 0), part(layout, 1, 0)]));
+            Unit {
+                inputs: vec![t.port(kind, layout, vec![at(0)], &[0])],
+                outputs: vec![t.port(pair, both, vec![at(0), at(0)], &[1, 2])],
+                shape_fields: vec![field],
+                storage: vec![
+                    Storage::Input(need(bytes, vec![at(0)])),
+                    Storage::Alias(Slot(0)),
+                    Storage::Alias(Slot(0)),
+                ],
+                ..t.unit()
+            }
+        };
+        let mut t = Tables::default();
+        let text = (t.kinds.define(Kind::String), t.layouts.define(Layout::Utf8));
+        let unit = aliases(t, text, ShapeField::EncodedLength, 1);
+        let repeated = Some(Defect::PlaneRepeated {
+            port: RESULT,
+            plane: Plane(1),
+        });
+        let mut t = Tables::default();
+        let reals = t.reals();
+        let numeric = aliases(t, reals, ShapeField::Domain { rank: 1 }, 8);
+        assert_eq!(numeric.check().defect(), repeated);
+        let mut different = unit.clone();
+        different.outputs[0].shape[0] = ShapeEntry::Fixed(ShapeValue::EncodedLength(9));
+        assert_eq!(different.check().defect(), repeated);
+        let mut again = unit.clone();
+        again.outputs[0].planes[1] = Slot(1);
+        assert_eq!(again.check().defect(), repeated);
+        assert!(unit.check().is_ok());
     }
 
     #[test]
