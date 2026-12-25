@@ -1903,11 +1903,13 @@ pub struct ScreenWindow {
 }
 
 /// The optional anonymous screen of a document. Its observations share the
-/// program's identities and read one settled science snapshot. Science
-/// bindings evaluate at the run's precision. Reading a science value
-/// in the screen rounds each Real leaf to binary32. Screen expressions,
-/// including functions called there, private State and inputs, use
-/// binary32 even in a binary64 run.
+/// program's identities and read one settled science snapshot. Params,
+/// State and other bindings computed outside the screen retain the run's
+/// precision. A screen read rounds each Real leaf of such a value to
+/// binary32, including values captured by a function. Round to nearest
+/// with ties to even, preserving signed zero and overflowing to signed
+/// infinity. Screen arithmetic, including the bodies of functions called
+/// there, private State and inputs, uses binary32 even in a binary64 run.
 ///
 /// Each scalar input list begins with the drawable width and height
 /// in backing pixels, both Int. Only painting takes masks. Paint and
@@ -1989,7 +1991,8 @@ pub enum RasterTarget {
 /// A display program for a single revision. Its input nodes are scalar
 /// value demands at one settled step. For a screen program,
 /// a Param in [the paint inputs](Screen::paint) takes its value from
-/// that same frame. Supply the bits of all inputs in order as
+/// that same frame. A Real demand names the value after rounding at
+/// the [screen boundary](Screen). Supply the bits of all inputs in order as
 /// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
 /// cannot supply a demand or become part of a run.
 #[derive(Clone, Debug)]
@@ -2141,6 +2144,7 @@ pub trait Supplier {
 
     /// Like [`Self::register_expression`], with a local Tuple of scalars
     /// named by `tuple` and an optional rank-two Int Array named by `mask`.
+    /// Real inputs and arithmetic use the run's precision.
     /// The caller chooses distinct local names. They are invisible to the
     /// document, including functions the expression calls. Changing the
     /// values or dimensions at observation time leaves the registered
@@ -2175,10 +2179,10 @@ pub trait Supplier {
     /// returned packed word exactly as it would an observed Array element.
     /// For a Metal run, compute the same packed Int with the same operations
     /// and rounding as the numerical Metal fill. A Metal display may also
-    /// take a screen from a Wasm run. Its scalar inputs must already have
-    /// crossed the [screen precision boundary](Screen). Capture and
-    /// presentation use the same program. None leaves ordinary observation
-    /// available.
+    /// take a screen from a Wasm run. Operations within the shader then
+    /// follow Metal arithmetic, including its intrinsic approximations.
+    /// Capture and presentation use the same program. None leaves ordinary
+    /// observation available.
     fn raster_shader(
         &self,
         _expression: Expression,
