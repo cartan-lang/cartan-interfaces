@@ -3477,9 +3477,11 @@ pub mod execution {
         /// fell short by a finite amount before a submission. The attempt
         /// keeps its receipt, the grants covering work already accepted, the
         /// slots it provisioned, the frame it resolved, its measured facts and
-        /// its decisions. `measured` gives each shape value settled, by the
-        /// content digest of its checked unit and its [`c::ShapeRef`], which
-        /// is local to that unit, and may be empty. `required_total_bytes` is
+        /// its decisions. `measured` gives each shape value settled on the
+        /// current snapshot, by checked unit digest and local [`c::ShapeRef`].
+        /// For an advance it covers all parts of the unfinished update only.
+        /// The receipt retains issue history across updates. The list may
+        /// be empty. `required_total_bytes` is
         /// the attempt's revised requirement, in absolute bytes. A grant for
         /// the shortfall, extended against the current occupancy and
         /// outstanding obligations, lets [`Engine::resume`] continue the same
