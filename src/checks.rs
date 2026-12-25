@@ -1758,12 +1758,17 @@ impl Unit {
                     return Err(Defect::AliasOfNonInput(*slot));
                 };
                 let share = match governed.over[plane].as_deref() {
-                    Some([i]) if fields[*i] == ShapeField::EncodedLength => {
-                        let length = &port.shape[*i];
+                    Some([outer @ .., i]) if fields[*i] == ShapeField::EncodedLength => {
+                        let length = outer.is_empty().then_some(&port.shape[*i]);
                         if input {
-                            text_inputs.insert(backing, length);
+                            // All descriptions of a shared slot must agree.
+                            let known = text_inputs.entry(backing).or_insert(length);
+                            if *known != length {
+                                *known = None;
+                            }
                         }
                         matches!(stated, Storage::Alias(_))
+                            && length.is_some()
                             && text_inputs.get(&backing) == Some(&length)
                     }
                     _ => false,

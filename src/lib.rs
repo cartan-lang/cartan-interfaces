@@ -856,7 +856,8 @@ pub struct Need {
 /// Code must access only its assigned regions and may assume neither that a
 /// region starts at its allocation base nor that distinct slots occupy
 /// distinct allocations. Regions for distinct slots do not overlap except
-/// through aliases.
+/// through aliases. Unchanged UTF-8 results shared by [`Storage::Alias`]
+/// may remain shared when bound to distinct read-only input slots.
 ///
 /// Gap: the target-specific representation of a base is unspecified.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -876,8 +877,9 @@ pub enum Storage {
     Output(Need),
     /// A result plane sharing an unchanged input plane's storage. A whole
     /// input value returned unchanged is represented by `Selection`.
-    /// Distinct aliases may repeat one read-only UTF-8 input in a result
-    /// when each uses that input's encoded length.
+    /// Distinct aliases may repeat one read-only UTF-8 input in a result.
+    /// Its encoded length must agree across all its input and result
+    /// occurrences, and none of those occurrences may be under an Optional.
     Alias(Slot),
     /// Storage private to one execution of the unit, with no external
     /// identity.
@@ -901,8 +903,8 @@ pub struct InputPort {
     pub layout: LayoutRef,
     /// One entry per shape field of the kind, in the kind's order.
     pub shape: Vec<ShapeEntry>,
-    /// One storage slot per layout plane. Distinct planes of one value cannot
-    /// share storage.
+    /// One distinct storage slot per layout plane. Only unchanged UTF-8
+    /// aliases can share the same read-only region, as in [`Region`].
     pub planes: Vec<Slot>,
     /// What the code assumes of the bound value's shape beyond what the port
     /// brings: each entry says that one of the port's shape fields equals a
@@ -3360,11 +3362,13 @@ pub mod execution {
         /// advance, the receipt may omit launch history for that advance.
         fn visit_launches(&self, visit: &mut dyn FnMut(u32));
 
-        /// For an eligible initialization or observation, visit the shape
+        /// After a successful initialization or observation, visit the shape
         /// measurements consumed by the attempt, including reused values.
-        /// The unit index in the procedure scopes the shape reference.
-        /// A fact with conflicting measurements is omitted. Advances span
-        /// distinct snapshots and report no single set of shape values.
+        /// The unit's position in the `units` array of [`Procedure::write_json`]
+        /// scopes the shape reference. A repeated unit reports the same facts
+        /// at each position. Omit facts with conflicting measurements.
+        /// Visit nothing before completion, on failure, or for an advance
+        /// that can span several snapshots.
         fn visit_measurements(&self, visit: &mut dyn FnMut(usize, c::ShapeRef, &c::ShapeValue));
 
         /// The attempt as JSON: its procedure, the arm each decision

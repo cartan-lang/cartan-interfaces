@@ -1316,6 +1316,24 @@ mod unit {
         let mut again = unit.clone();
         again.outputs[0].planes[1] = Slot(1);
         assert_eq!(again.check().defect(), repeated);
+
+        let mut ambiguous = unit.clone();
+        let mut alternative = ambiguous.inputs[0].clone();
+        alternative.shape[0] = ShapeEntry::Fixed(ShapeValue::EncodedLength(9));
+        ambiguous.inputs.insert(0, alternative);
+        assert_eq!(ambiguous.clone().check().defect(), repeated);
+        ambiguous.inputs.reverse();
+        assert_eq!(ambiguous.check().defect(), repeated);
+
+        let mut guarded = unit.clone();
+        let input = &mut guarded.inputs[0];
+        input.kind = guarded.kinds.define(Kind::Optional(input.kind));
+        input.layout = guarded.layouts.define(Layout::Optional(input.layout));
+        input
+            .shape
+            .insert(0, ShapeEntry::Fixed(ShapeValue::Presence(true)));
+        guarded.inputs.push(unit.inputs[0].clone());
+        assert_eq!(guarded.check().defect(), repeated);
         assert!(unit.check().is_ok());
     }
 
