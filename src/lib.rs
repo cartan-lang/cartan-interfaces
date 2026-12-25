@@ -1903,12 +1903,17 @@ pub struct ScreenWindow {
 }
 
 /// The optional anonymous screen of a document. Its observations share the
-/// program's identities and read one settled science snapshot. Each scalar
-/// input list begins with the drawable width and height in backing pixels,
-/// both Int. Only painting takes masks. Paint and input times count
-/// monotonic seconds from installation of the screen. Subtract this
-/// origin before conversion to the program's Real width. Supply only
-/// finite, nonnegative times representable within that width's range.
+/// program's identities and read one settled science snapshot. Science
+/// bindings evaluate at the run's precision. Reading a science value
+/// in the screen rounds each Real leaf to binary32. Screen expressions,
+/// including functions called there, private State and inputs, use
+/// binary32 even in a binary64 run.
+///
+/// Each scalar input list begins with the drawable width and height
+/// in backing pixels, both Int. Only painting takes masks. Paint and
+/// input times count monotonic seconds from installation of the screen.
+/// Subtract this origin before conversion to binary32. Supply only
+/// finite, nonnegative times in the binary32 range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Screen {
     pub window: ScreenWindow,
@@ -2075,7 +2080,8 @@ pub trait Supplier {
     }
 
     /// The document's optional terminal output, independent of its screen.
-    /// Supply two positive Int scalars, the available columns and rows,
+    /// Terminal expressions use the run's precision. Supply two positive
+    /// Int scalars, the available columns and rows,
     /// and no masks. A read observes a bounded rank-two Array with the
     /// ordered Product fiber `(glyph: Int, fg: Int, bg: Int)`. Site
     /// `[i, j]` occupies column `i` and row `j` from the bottom, counting
@@ -2167,10 +2173,12 @@ pub trait Supplier {
     /// Metal supplies `uint cartan_pixel(uint2 site, constant uint* words)`.
     /// The host supplies an in-bounds integer site and presents the
     /// returned packed word exactly as it would an observed Array element.
-    /// Use only with a Metal run. Compute the same packed Int with the
-    /// same operations and rounding as the numerical Metal fill. Capture
-    /// and presentation use the same program. None leaves ordinary
-    /// observation available.
+    /// For a Metal run, compute the same packed Int with the same operations
+    /// and rounding as the numerical Metal fill. A Metal display may also
+    /// take a screen from a Wasm run. Its scalar inputs must already have
+    /// crossed the [screen precision boundary](Screen). Capture and
+    /// presentation use the same program. None leaves ordinary observation
+    /// available.
     fn raster_shader(
         &self,
         _expression: Expression,
