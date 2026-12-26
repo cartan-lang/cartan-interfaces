@@ -1825,6 +1825,10 @@ pub struct TextLayout {
     pub editor: Option<BoundExpression>,
 }
 
+/// The most numbers a mesh vertex holds after its position. WebGPU
+/// guarantees 16 interpolated groups of four, and Metal has more.
+pub const VERTEX_ATTRIBUTES: usize = 32;
+
 /// One member of a screen drawing, in back-to-front order over white.
 /// Composite straight RGBA by source-over. An unavailable pass makes
 /// the complete drawing unavailable.
@@ -1837,21 +1841,27 @@ pub enum ScreenLayer {
     /// The element is a Product of three vertices of the same kind,
     /// taken in declaration order. Corner names are immaterial.
     ///
-    /// Each vertex is a Product of binary32 fields. With depth disabled
-    /// these are x, y, r, g, b, a, with positions normalized from the
-    /// lower left. With depth enabled they are x, y, z, w, r, g, b, a
-    /// in homogeneous clip coordinates. Clip to -w through w in x and y
-    /// and zero through w in z.
+    /// Each vertex is a Product that opens with its position in binary32
+    /// Reals. With depth disabled these are x, y, normalized from the
+    /// lower left. With depth enabled they are x, y, z, w in homogeneous
+    /// clip coordinates. Clip to -w through w in x and y and zero through
+    /// w in z.
+    ///
+    /// The author names the fields that follow. Each is a binary32 Real
+    /// or a Vector of them, and together they hold at most
+    /// [`VERTEX_ATTRIBUTES`] numbers. Interpolate every number with
+    /// perspective correction. Without a fragment expression the fields
+    /// are exactly r, g, b, a.
     Triangles {
         /// Depth passes in one frame share a buffer cleared to 1, test
         /// for strictly smaller depth and write on a pass. Other layers
         /// ignore that buffer.
         depth: bool,
-        /// Optional sample expression with the same fields as a vertex,
-        /// bound in field order. For flat geometry supply normalized
+        /// Optional sample expression with the same fields as a vertex.
+        /// Its scalars are the vertex's numbers in field order, a Vector's
+        /// components in turn. For flat geometry supply normalized
         /// pixel-center x and y. For depth geometry supply homogeneous
-        /// clip position. Use perspective-correct interpolation for the
-        /// vertex attributes. Without an expression, use the interpolated
+        /// clip position. Without an expression, use the interpolated
         /// color directly as straight RGBA.
         fragment: Option<BoundExpression>,
     },
@@ -2192,13 +2202,15 @@ pub trait Supplier {
     }
 
     /// Present a color at one covered [mesh sample](ScreenLayer::Triangles).
-    /// The six or eight binary32 Reals are local to each invocation and
-    /// never occur in the returned input demands. The expression may also
-    /// capture scalar inputs of that screen's paint observation.
+    /// The vertex's numbers are local to each invocation and never occur
+    /// in the returned input demands. The expression may also capture
+    /// scalar inputs of that screen's paint observation.
     ///
-    /// Metal defines
-    /// `float4 cartan_fragment(float4 pos, float4 v, constant uint* words)`.
-    /// WGSL defines `fn cartan_fragment(pos: vec4f, v: vec4f) -> vec4f`.
+    /// Metal defines `float4 cartan_fragment(float4 pos,
+    /// thread const float4* v, constant uint* words)`. WGSL defines
+    /// `fn cartan_fragment(pos: vec4f, v: array<vec4f, 8>) -> vec4f`.
+    /// Number `i` after the position is `v[i / 4][i % 4]`. The host
+    /// supplies all [`VERTEX_ATTRIBUTES`] places and sets the unused to zero.
     /// The WGSL host supplies `fn cartan_word(i: u32) -> u32` for the
     /// same zero-based sequence of [input words](RasterShader).
     /// For flat geometry the last two position components are unused.
