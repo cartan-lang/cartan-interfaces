@@ -2014,10 +2014,10 @@ pub enum WorkCount {
     StateSites(StateId),
 }
 
-/// Why expression registration did not extend the accepted program.
+/// Why a supplier could not serve an expression request.
 #[derive(Debug)]
 pub enum ExpressionError<D> {
-    /// This supplier does not provide expression registration.
+    /// This supplier does not implement the requested operation.
     Unsupported,
     /// The expression was refused, with its retained source diagnostic.
     Refused(D),
@@ -2203,13 +2203,17 @@ pub trait Supplier {
     /// same zero-based sequence of [input words](RasterShader).
     /// For flat geometry the last two position components are unused.
     /// The result is straight RGBA. The caller supplies rasterization,
-    /// clipping and blending. None means the function cannot run here.
+    /// clipping and blending. Unlike an optional direct pixel shader,
+    /// this function is required by the drawing. A supplier that emits
+    /// fragments reports a refused expression with its diagnostic,
+    /// identifying the operation and source location when available.
+    /// Device and presentation failures occur outside this request.
     fn fragment(
         &self,
         _expression: &BoundExpression,
         _target: RasterTarget,
-    ) -> Option<RasterShader> {
-        None
+    ) -> Result<RasterShader, ExpressionError<Self::Diagnostic>> {
+        Err(ExpressionError::Unsupported)
     }
 
     /// A diagnostic as structured data, for an application's one formatter.
