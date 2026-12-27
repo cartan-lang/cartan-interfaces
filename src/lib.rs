@@ -3023,8 +3023,15 @@ pub mod execution {
         pub grouped: bool,
         /// Numeric evaluations per site, excluding address calculations.
         pub operations: u64,
+        /// The evaluations among `operations` that divide or take a square
+        /// root, exponential, logarithm, sine, cosine or power.
+        pub costly: u64,
         /// Logical Array bytes read and written per site, including scratch.
+        /// Each read counts, e.g. three neighbors of one plane count thrice.
         pub bytes: u64,
+        /// The same bytes with each plane counted once for each stage that
+        /// reads it and once for each stage that writes it.
+        pub distinct_bytes: u64,
     }
 
     /// An optional pathway a provider offers before emitting a unit, whose
