@@ -746,7 +746,7 @@ pub enum ShapeValue {
 }
 
 /// An index into a unit's shape-value table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShapeRef(pub u32);
 
 /// A fixed shape value or a reference into the unit's shape table.
@@ -1298,6 +1298,28 @@ pub enum TextOp {
         slot: Slot,
         format: TextFormat,
     },
+    /// The whole of a bound UTF-8 String. `length` is its encoded length.
+    Input {
+        slot: Slot,
+        length: ShapeRef,
+    },
+    /// The code points of a bound UTF-8 String from the first bound up to
+    /// but excluding the second. Clip both to the String. The result is
+    /// empty where the second does not exceed the first.
+    Slice {
+        slot: Slot,
+        length: ShapeRef,
+        bounds: [TextBound; 2],
+    },
+}
+
+/// One end of a String slice, counted in code points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextBound {
+    Fixed(i32),
+    /// An Int in a checked input slot, captured as for
+    /// [`TextOp::FormatInput`].
+    Input(Slot),
 }
 
 /// A native text stage, aligned by index with a unit's stage list. Every stage
@@ -1332,6 +1354,14 @@ pub enum HostStage {
         output: Slot,
         entries: Vec<(String, i32)>,
     },
+    /// Count the code points of a String, saturating at the Int range. The
+    /// ports are those of [`HostStage::LookupInt`], and this stage is
+    /// supplied alone.
+    CountUtf8 {
+        text: Slot,
+        length: ShapeRef,
+        output: Slot,
+    },
 }
 
 /// A native artifact implementing a text computation. Several logical
@@ -1347,7 +1377,9 @@ pub enum HostStage {
 /// no fill or result publication follows it.
 /// Counting and writing use the same formatting semantics, with checked sizes
 /// and bounded output. Temporary text cannot bypass Runtime storage accounting.
-/// Comparison reads bound String inputs. Formatting can read bound scalar inputs.
+/// Comparison, joining and slicing read bound String inputs. Formatting and
+/// slice bounds can read bound scalar inputs. Both text stages of a unit that
+/// reads a String use its encoded length.
 #[derive(Clone, Debug, Default)]
 pub struct HostCode {
     pub text: Vec<TextOp>,
@@ -1796,33 +1828,26 @@ pub struct BoundExpression {
 /// same dimensions, private fields and optional paint time as the
 /// image, without masks. The host measures and rasterizes the String.
 /// Equal inputs can share a result while the font environment stays fixed.
-/// An unmatched delimiter, invalid or unsupported formula, unavailable
-/// named face or missing required math font gives a display diagnostic
-/// and makes the drawing unavailable for this frame.
+/// An unavailable named face or missing required math font gives a display
+/// diagnostic and makes the drawing unavailable for this frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextLayout {
     /// The String to lay out. Newlines separate rows, first at the top.
     /// Within a label row, paired `$` delimit inline LaTeX math on the
     /// text baseline. In the decoded String `\$` denotes a literal dollar.
-    /// Editor text is always literal.
+    /// Show a row with an unmatched delimiter or a rejected formula as
+    /// written, and report an error for the layout.
     pub message: BoundExpression,
+    /// Take every character of the message as written, start all rows at
+    /// the left edge and default to a fixed-pitch face. Such a layout
+    /// supplies caret positions in place of the error.
+    pub literal: bool,
     /// A positive Int font size in backing pixels.
     pub size: BoundExpression,
     /// Optional String naming an installed face for the label's prose.
     /// Omission selects the system default. Math uses an installed math
-    /// font. Absent for editors.
+    /// font.
     pub face: Option<BoundExpression>,
-    /// For the screen's optional editor, four Ints giving left, bottom,
-    /// width and height in backing pixels. The message is the current
-    /// text from [`Screen::editor_state`].
-    /// The reported dimensions describe the visible box. The mask has
-    /// twice its height. The lower half holds glyph coverage and the
-    /// upper half holds matching token codes. In order from 0 through
-    /// 9 these are plain, keyword, constant, number, String, comment,
-    /// operator, punctuation, function and type. Add 16 for selection
-    /// and 32 for a caret. A screen has at most one editor. The handler
-    /// decides which proposed edits to accept.
-    pub editor: Option<BoundExpression>,
 }
 
 /// The most numbers a mesh vertex holds after its position. WebGPU
@@ -1876,6 +1901,9 @@ pub enum ScreenLayer {
 pub struct ScreenFields {
     pub kind: KindRef,
     pub inputs: Vec<ParamId>,
+    /// The masks of every layout as for [`Screen::paint`], for an input
+    /// transition that reads a layout. Empty otherwise.
+    pub masks: Vec<ParamId>,
     pub roots: Vec<Expression>,
 }
 
@@ -1922,7 +1950,8 @@ pub struct ScreenWindow {
 /// there, private State and inputs, uses binary32 even in a binary64 run.
 ///
 /// Each scalar input list begins with the drawable width and height
-/// in backing pixels, both Int. Only painting takes masks. Paint and
+/// in backing pixels, both Int. Only painting and an input transition take
+/// masks. Paint and
 /// input times count monotonic seconds from installation of the screen.
 /// Subtract this origin before conversion to binary32. Supply only
 /// finite, nonnegative times in the binary32 range.
@@ -1945,12 +1974,17 @@ pub struct Screen {
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
     /// Private values follow the dimensions, then the optional time and
-    /// three Ints per layout in order. Width and height describe the
-    /// visible layout in backing pixels. An editor's mask also contains
-    /// the codes specified by [its viewport](TextLayout::editor).
+    /// the measurements of each layout in order: width, height and baseline
+    /// (Int), then for a label whether it has an error (Bool). A literal
+    /// layout has no error. Width and height are in backing pixels.
     /// Baseline is the first row's baseline measured from the bottom.
-    /// Supply one mask per layout in the same order with origin [0, 0]
-    /// at the lower left and coverage from 0 to 255. Painting has no effect.
+    /// Supply the masks of each layout in the same order. The first has
+    /// origin [0, 0] at the lower left and coverage from 0 to 255. A literal
+    /// layout has a second, whose row `i` holds three Ints: the horizontal
+    /// place of a caret before code point `i`, the baseline of its row, and
+    /// the code point itself. Places are in the layout's pixels from the
+    /// lower left. A last row gives the place after the text and code 0. A
+    /// place inside a grapheme repeats the place before it. Painting has no effect.
     pub paint: BoundExpression,
     /// Empty for a single image. Otherwise one entry per Tuple member.
     pub layers: Vec<ScreenLayer>,
@@ -1959,11 +1993,6 @@ pub struct Screen {
     /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<ScreenFields>,
-    /// Zero-based index in the private leaves, excluding dimensions, of
-    /// the editor's text (String). Its anchor and caret (Int UTF-8 byte
-    /// offsets) immediately follow it. Only an accepted transition changes
-    /// the field. Present exactly when a layout requests an editor.
-    pub editor_state: Option<usize>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
@@ -1971,15 +2000,22 @@ pub struct Screen {
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), digit (Int), erase, enter and command (Bool). A pointer
-    /// event has one pointer flag set, digit −1 and no key flags.
-    /// A key press has position [0, 0] and all pointer flags clear.
-    /// It supplies either a digit from 0 through 9 with all key flags
-    /// clear, or digit −1 with erase or enter set. Command modifies
-    /// enter. An editor operation alone has no key flags and digit −1.
+    /// (Bool), digit (Int), text and key (String), command, shift, option and
+    /// control (Bool) and scroll (Real). One of these describes the event: a
+    /// pointer flag, a key with the text it types, or the scroll in backing
+    /// pixels, positive toward the start of the content. The others are
+    /// clear, empty or zero, and digit is −1 except for text of one digit.
+    /// Only a pointer event or a scroll has a position other than [0, 0].
+    /// A key is `enter`, `tab`, `escape`, `space`, `backspace`, `delete`,
+    /// `left`, `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`,
+    /// or else its character in lower case, without the effect of command,
+    /// option or control. The text is what the key types with its modifiers,
+    /// empty for a named key other than `space` and for command and control.
+    /// The platform's paste supplies the clipboard as the text of its key.
     /// Supply the event time (Real) in seconds on the paint clock at input.
-    /// When `editor_state` is present, append the proposed text, anchor
-    /// and caret in that order, unchanged for an unrelated event.
+    /// If the transition has masks, append the measurements of every layout as for
+    /// paint. Resolve them on the snapshot the transition reads, with the
+    /// event time as the frame time.
     /// The result is a Tuple of two Structs. The first has the shape of
     /// the private State. The second names root Data declarations and
     /// gives their proposed Bool or String values. Either Struct may be empty.
