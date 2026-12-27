@@ -2066,10 +2066,17 @@ impl HostCode {
             return Err(HostDefect::Inputs);
         }
         let mut inputs = BTreeMap::new();
+        let mut strings = BTreeMap::new();
         for port in &unit.inputs {
             let [slot] = port.planes.as_slice() else {
                 return Err(HostDefect::Inputs);
             };
+            if let Some(length) = unit.string_input(port) {
+                if strings.insert(slot.0, length).is_some() {
+                    return Err(HostDefect::Storage { slot: *slot });
+                }
+                continue;
+            }
             let Some((scalar, boolean)) = unit.text_scalar(port) else {
                 return Err(HostDefect::Inputs);
             };
@@ -2083,7 +2090,7 @@ impl HostCode {
                 || !need.capacity.0.is_empty()
                 || !port.shape.is_empty()
                 || !port.assumes.is_empty()
-                || inputs.insert(slot.0, boolean).is_some()
+                || inputs.insert(slot.0, (scalar, boolean)).is_some()
             {
                 return Err(HostDefect::Storage { slot: *slot });
             }
@@ -2104,16 +2111,28 @@ impl HostCode {
                     check_text_format(at, *format, matches!(value, TextScalar::Bool(_)))?;
                 }
                 TextOp::FormatInput { slot, format } => {
-                    let boolean = inputs
+                    let (_, boolean) = inputs
                         .get(&slot.0)
                         .ok_or(HostDefect::Storage { slot: *slot })?;
                     check_text_format(at, *format, *boolean)?;
                     referenced.insert(slot.0);
                 }
+                TextOp::Input { slot, length } | TextOp::Slice { slot, length, .. } => {
+                    if strings.get(&slot.0) != Some(length) {
+                        return Err(HostDefect::Storage { slot: *slot });
+                    }
+                    referenced.insert(slot.0);
+                    for bound in operation.bounds() {
+                        if inputs.get(&bound.0) != Some(&(Scalar::I32, false)) {
+                            return Err(HostDefect::Storage { slot: bound });
+                        }
+                        referenced.insert(bound.0);
+                    }
+                }
             }
         }
         let reads: Vec<_> = referenced.into_iter().map(Slot).collect();
-        if reads.len() != inputs.len() {
+        if reads.len() != inputs.len() + strings.len() {
             return Err(HostDefect::Inputs);
         }
         if !reads.is_empty() {
@@ -2137,6 +2156,10 @@ impl HostCode {
                     Some(TextOp::FormatInput { slot, .. }) => {
                         needed.insert(slot.0);
                     }
+                    Some(operation @ (TextOp::Input { slot, .. } | TextOp::Slice { slot, .. })) => {
+                        needed.insert(slot.0);
+                        needed.extend(operation.bounds().map(|bound| bound.0));
+                    }
                     Some(_) => {}
                     None => return Err(HostDefect::Stage { index: 0 }),
                 }
@@ -2147,7 +2170,7 @@ impl HostCode {
         }
         for (index, storage) in unit.storage.iter().enumerate() {
             let slot = Slot(index as u32);
-            if inputs.contains_key(&slot.0) {
+            if inputs.contains_key(&slot.0) || strings.contains_key(&slot.0) {
                 continue;
             }
             let Storage::Output(need) = storage else {
@@ -2184,6 +2207,7 @@ impl HostCode {
         if self.stages.len() != unit.stages.len() {
             return Err(HostDefect::StageCount);
         }
+        let lengths: Vec<_> = strings.values().copied().collect();
         let mut measurements = HashMap::new();
         let mut filled = HashSet::new();
         for (index, (operation, stage)) in self.stages.iter().zip(&unit.stages).enumerate() {
@@ -2199,7 +2223,7 @@ impl HostCode {
                     let valid = unit.shape_fields.get(output.0 as usize)
                         == Some(&ShapeField::EncodedLength)
                         && stage.writes.is_empty()
-                        && stage.uses.is_empty()
+                        && stage.uses == lengths
                         && stage.determines == [*output];
                     measurements.insert(output.0, *text);
                     (*text, valid)
@@ -2216,7 +2240,7 @@ impl HostCode {
                         ShapeEntry::Runtime(reference)
                             if measurements.get(&reference.0) == Some(text) =>
                         {
-                            vec![*reference]
+                            lengths.iter().copied().chain([*reference]).collect()
                         }
                         _ => return Err(defect),
                     };
@@ -2241,10 +2265,12 @@ impl HostCode {
             }
         }
         for (index, _) in unit.storage.iter().enumerate() {
-            if !inputs.contains_key(&(index as u32)) && !filled.contains(&(index as u32)) {
-                return Err(HostDefect::Storage {
-                    slot: Slot(index as u32),
-                });
+            let index = index as u32;
+            if !inputs.contains_key(&index)
+                && !strings.contains_key(&index)
+                && !filled.contains(&index)
+            {
+                return Err(HostDefect::Storage { slot: Slot(index) });
             }
         }
         Ok(())
@@ -2276,24 +2302,11 @@ impl HostCode {
             return Err(HostDefect::Inputs);
         }
         for (&slot, &length) in reads.iter().zip(uses) {
-            let shape = [ShapeEntry::Runtime(length)];
-            let input = unit.inputs.iter().any(|port| {
-                matches!(port.node, Node::Param(_) | Node::Derived(_))
-                    && port.planes == [slot]
-                    && port.shape == shape
-                    && port.assumes.is_empty()
-                    && matches!(unit.kinds.get(port.kind), Some(Kind::String))
-                    && matches!(unit.layouts.get(port.layout), Some(Layout::Utf8))
-            });
-            let Some(Storage::Input(need)) = unit.storage.get(slot.0 as usize) else {
-                return Err(HostDefect::Storage { slot });
-            };
-            if !input
-                || need.memory != Memory::Host
-                || need.element_bytes != 1
-                || need.align != 1
-                || need.capacity.0 != shape
-            {
+            let input = unit
+                .inputs
+                .iter()
+                .any(|port| port.planes == [slot] && unit.string_input(port) == Some(length));
+            if !input {
                 return Err(HostDefect::Storage { slot });
             }
         }
@@ -2327,6 +2340,20 @@ impl HostCode {
     }
 }
 
+impl TextOp {
+    /// The input slots that bound a slice.
+    fn bounds(&self) -> impl Iterator<Item = Slot> {
+        let bounds = match self {
+            Self::Slice { bounds, .. } => bounds.map(Some),
+            _ => [None; 2],
+        };
+        bounds.into_iter().filter_map(|bound| match bound {
+            Some(TextBound::Input(slot)) => Some(slot),
+            _ => None,
+        })
+    }
+}
+
 fn check_text_format(at: TextRef, format: TextFormat, boolean: bool) -> Result<(), HostDefect> {
     if format.digits.is_some_and(|digits| digits > 17) || boolean && format != TextFormat::default()
     {
@@ -2336,6 +2363,28 @@ fn check_text_format(at: TextRef, format: TextFormat, boolean: bool) -> Result<(
 }
 
 impl Unit {
+    /// The encoded length of a String bound from Host memory, or none for
+    /// any other input.
+    pub fn string_input(&self, port: &InputPort) -> Option<ShapeRef> {
+        let ([slot], [ShapeEntry::Runtime(length)]) =
+            (port.planes.as_slice(), port.shape.as_slice())
+        else {
+            return None;
+        };
+        let Some(Storage::Input(need)) = self.storage.get(slot.0 as usize) else {
+            return None;
+        };
+        (matches!(port.node, Node::Param(_) | Node::Derived(_))
+            && port.assumes.is_empty()
+            && matches!(self.kinds.get(port.kind), Some(Kind::String))
+            && matches!(self.layouts.get(port.layout), Some(Layout::Utf8))
+            && need.memory == Memory::Host
+            && need.element_bytes == 1
+            && need.align == 1
+            && need.capacity.0 == port.shape)
+            .then_some(*length)
+    }
+
     /// The physical scalar and whether it is a Bool read by native formatting.
     pub fn text_scalar(&self, port: &InputPort) -> Option<(Scalar, bool)> {
         let Kind::Fiber(fiber) = self.kinds.get(port.kind)? else {

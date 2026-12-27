@@ -746,7 +746,7 @@ pub enum ShapeValue {
 }
 
 /// An index into a unit's shape-value table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShapeRef(pub u32);
 
 /// A fixed shape value or a reference into the unit's shape table.
@@ -1298,6 +1298,28 @@ pub enum TextOp {
         slot: Slot,
         format: TextFormat,
     },
+    /// The whole of a bound UTF-8 String. `length` is its encoded length.
+    Input {
+        slot: Slot,
+        length: ShapeRef,
+    },
+    /// The code points of a bound UTF-8 String from the first bound up to
+    /// but excluding the second. Clip both to the String. The result is
+    /// empty where the second does not exceed the first.
+    Slice {
+        slot: Slot,
+        length: ShapeRef,
+        bounds: [TextBound; 2],
+    },
+}
+
+/// One end of a String slice, counted in code points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TextBound {
+    Fixed(i32),
+    /// An Int in a checked input slot, captured as for
+    /// [`TextOp::FormatInput`].
+    Input(Slot),
 }
 
 /// A native text stage, aligned by index with a unit's stage list. Every stage
@@ -1347,7 +1369,9 @@ pub enum HostStage {
 /// no fill or result publication follows it.
 /// Counting and writing use the same formatting semantics, with checked sizes
 /// and bounded output. Temporary text cannot bypass Runtime storage accounting.
-/// Comparison reads bound String inputs. Formatting can read bound scalar inputs.
+/// Comparison, joining and slicing read bound String inputs. Formatting and
+/// slice bounds can read bound scalar inputs. Both text stages of a unit that
+/// reads a String use its encoded length.
 #[derive(Clone, Debug, Default)]
 pub struct HostCode {
     pub text: Vec<TextOp>,
