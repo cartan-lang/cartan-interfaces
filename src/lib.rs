@@ -1994,11 +1994,11 @@ pub struct Screen {
     /// Baseline is the first row's baseline measured from the bottom.
     /// Supply the masks of each layout in the same order. The first has
     /// origin [0, 0] at the lower left and coverage from 0 to 255. A literal
-    /// layout has a second, whose row `i` holds two Ints: the horizontal
-    /// place of a caret before code point `i`, and the baseline of its row,
-    /// both in the layout's pixels from the lower left. A last row gives
-    /// the place after the text. A place inside a grapheme repeats the place
-    /// before it. Painting has no effect.
+    /// layout has a second, whose row `i` holds three Ints: the horizontal
+    /// place of a caret before code point `i`, the baseline of its row, and
+    /// the code point itself. Places are in the layout's pixels from the
+    /// lower left. A last row gives the place after the text and code 0. A
+    /// place inside a grapheme repeats the place before it. Painting has no effect.
     pub paint: BoundExpression,
     /// Empty for a single image. Otherwise one entry per Tuple member.
     pub layers: Vec<ScreenLayer>,
@@ -2019,16 +2019,19 @@ pub struct Screen {
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), digit (Int), text and key (String), command, shift and option
-    /// (Bool) and scroll (Real). Exactly one of these describes the event: a
-    /// pointer flag, the text typed or pasted, the key, or the scroll in
-    /// backing pixels, positive toward the start of the content. The others
-    /// are clear, empty or zero, and digit is −1 except for text of one
-    /// digit. An editor operation alone leaves all of them so.
+    /// (Bool), digit (Int), text and key (String), command, shift, option and
+    /// control (Bool) and scroll (Real). One of these describes the event: a
+    /// pointer flag, a key with the text it types, or the scroll in backing
+    /// pixels, positive toward the start of the content. The others are
+    /// clear, empty or zero, and digit is −1 except for text of one digit.
+    /// An editor operation alone leaves all of them so.
     /// Only a pointer event or a scroll has a position other than [0, 0].
-    /// A key is `enter`, `tab`, `escape`, `backspace`, `delete`, `left`,
-    /// `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`, or the
-    /// character of a key pressed with command.
+    /// A key is `enter`, `tab`, `escape`, `space`, `backspace`, `delete`,
+    /// `left`, `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`,
+    /// or else its character in lower case, without the effect of command,
+    /// option or control. The text is what the key types with its modifiers,
+    /// empty for a named key other than `space` and for command and control.
+    /// The platform's paste supplies the clipboard as the text of its key.
     /// Supply the event time (Real) in seconds on the paint clock at input.
     /// When `editor_state` is present, append the proposed text, anchor
     /// and caret in that order, unchanged for an unrelated event. If the
