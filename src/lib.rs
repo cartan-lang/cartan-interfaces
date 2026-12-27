@@ -1964,6 +1964,15 @@ pub struct Screen {
     /// seconds for every observation of a frame. Painting never fires
     /// an input transition.
     pub animated: bool,
+    /// Whether the screen binds the session. If true, one Bool follows the
+    /// dimensions in every scalar list except that of `initial`: whether an
+    /// advance request is outstanding. It is true whoever made the request
+    /// and turns false however the request ends. Observe the screen again
+    /// after either change.
+    pub session: bool,
+    /// The commands written in the handler, in source order, each as its text
+    /// at the prompt. Empty if there are none.
+    pub commands: Vec<String>,
     /// Resolve these on the same snapshot as paint. A host without text
     /// layout must refuse a screen that needs it before evaluating them.
     pub layouts: Vec<TextLayout>,
@@ -1973,7 +1982,8 @@ pub struct Screen {
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
-    /// Private values follow the dimensions, then the optional time and
+    /// Private values follow the dimensions and the optional session value,
+    /// then the optional time and
     /// the measurements of each layout in order: width, height and baseline
     /// (Int), then for a label whether it has an error (Bool). A literal
     /// layout has no error. Width and height are in backing pixels.
@@ -1989,14 +1999,14 @@ pub struct Screen {
     /// Empty for a single image. Otherwise one entry per Tuple member.
     pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
-    /// Only the dimensions are supplied. The result is a Struct of Bool,
+    /// Only the dimensions are supplied, never the session. The result is a Struct of Bool,
     /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<ScreenFields>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
-    /// dimensions and private values supply the two Real components of
+    /// dimensions, the optional session value and the private values supply the two Real components of
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
@@ -2016,12 +2026,16 @@ pub struct Screen {
     /// If the transition has masks, append the measurements of every layout as for
     /// paint. Resolve them on the snapshot the transition reads, with the
     /// event time as the frame time.
-    /// The result is a Tuple of two Structs. The first has the shape of
+    /// The result is a Tuple of three Structs. The first has the shape of
     /// the private State. The second names root Data declarations and
-    /// gives their proposed Bool or String values. Either Struct may be empty.
-    /// Both read the same snapshot. The host accepts them together, after
-    /// any changed Data have been published to the originating document.
-    /// Evaluation itself never edits source or advances science.
+    /// gives their proposed Bool or String values. The third has one Bool for
+    /// each of `commands`, in order: whether this invocation issues it. Any
+    /// Struct may be empty. All read the same snapshot. The host accepts the
+    /// first two together, after any changed Data have been published to the
+    /// originating document. It then issues the chosen commands once, in
+    /// order, and none if it refuses the transition.
+    /// Evaluation itself never edits source, advances science or issues a
+    /// command.
     pub next: Option<ScreenFields>,
 }
 
