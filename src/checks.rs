@@ -1169,8 +1169,8 @@ impl Frame {
             return None;
         }
         layout.check(words.len(), extent, axes.map(|axes| axes.iter().copied()))?;
-        let pairs = words[layout.start as usize..].chunks_exact_mut(2);
-        for (i, (pair, size)) in pairs.zip(extent.axis_sizes()?).enumerate() {
+        let (pairs, _) = words[layout.start as usize..].as_chunks_mut::<2>();
+        for (i, (pair, size)) in pairs.iter_mut().zip(extent.axis_sizes()?).enumerate() {
             let axis = axes.map_or(
                 WindowAxis {
                     first: 0,
@@ -1198,7 +1198,7 @@ impl<'a> Window<'a> {
     pub fn axes(
         self,
     ) -> impl DoubleEndedIterator<Item = WindowAxis> + ExactSizeIterator + Clone + 'a {
-        self.0.chunks_exact(2).map(|pair| WindowAxis {
+        self.0.as_chunks::<2>().0.iter().map(|pair| WindowAxis {
             first: pair[0],
             count: pair[1],
         })
@@ -1723,7 +1723,7 @@ impl Unit {
             let mut governed = Governed {
                 layouts: &self.layouts,
                 measures: &measures,
-                shape: &port.shape,
+                shape: port.shape,
                 over: vec![None; port.planes.len()],
                 absent_planes: vec![false; port.planes.len()],
                 absent_facts: vec![false; port.shape.len()],
