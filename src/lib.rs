@@ -1837,7 +1837,6 @@ pub struct TextLayout {
     /// text baseline. In the decoded String `\$` denotes a literal dollar.
     /// Show a row with an unmatched delimiter or a rejected formula as
     /// written, and report an error for the layout.
-    /// Editor text is always literal.
     pub message: BoundExpression,
     /// Take every character of the message as written, start all rows at
     /// the left edge and default to a fixed-pitch face. Such a layout
@@ -1847,19 +1846,8 @@ pub struct TextLayout {
     pub size: BoundExpression,
     /// Optional String naming an installed face for the label's prose.
     /// Omission selects the system default. Math uses an installed math
-    /// font. Absent for editors.
+    /// font.
     pub face: Option<BoundExpression>,
-    /// For the screen's optional editor, four Ints giving left, bottom,
-    /// width and height in backing pixels. The message is the current
-    /// text from [`Screen::editor_state`].
-    /// The reported dimensions describe the visible box. The mask has
-    /// twice its height. The lower half holds glyph coverage and the
-    /// upper half holds matching token codes. In order from 0 through
-    /// 9 these are plain, keyword, constant, number, String, comment,
-    /// operator, punctuation, function and type. Add 16 for selection
-    /// and 32 for a caret. A screen has at most one editor. The handler
-    /// decides which proposed edits to accept.
-    pub editor: Option<BoundExpression>,
 }
 
 /// The most numbers a mesh vertex holds after its position. WebGPU
@@ -1988,9 +1976,7 @@ pub struct Screen {
     /// Private values follow the dimensions, then the optional time and
     /// the measurements of each layout in order: width, height and baseline
     /// (Int), then for a label whether it has an error (Bool). A literal
-    /// layout and an editor have no error. Width and height describe the
-    /// visible layout in backing pixels. An editor's mask also contains
-    /// the codes specified by [its viewport](TextLayout::editor).
+    /// layout has no error. Width and height are in backing pixels.
     /// Baseline is the first row's baseline measured from the bottom.
     /// Supply the masks of each layout in the same order. The first has
     /// origin [0, 0] at the lower left and coverage from 0 to 255. A literal
@@ -2007,11 +1993,6 @@ pub struct Screen {
     /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<ScreenFields>,
-    /// Zero-based index in the private leaves, excluding dimensions, of
-    /// the editor's text (String). Its anchor and caret (Int UTF-8 byte
-    /// offsets) immediately follow it. Only an accepted transition changes
-    /// the field. Present exactly when a layout requests an editor.
-    pub editor_state: Option<usize>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
@@ -2024,7 +2005,6 @@ pub struct Screen {
     /// pointer flag, a key with the text it types, or the scroll in backing
     /// pixels, positive toward the start of the content. The others are
     /// clear, empty or zero, and digit is −1 except for text of one digit.
-    /// An editor operation alone leaves all of them so.
     /// Only a pointer event or a scroll has a position other than [0, 0].
     /// A key is `enter`, `tab`, `escape`, `space`, `backspace`, `delete`,
     /// `left`, `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`,
@@ -2033,9 +2013,7 @@ pub struct Screen {
     /// empty for a named key other than `space` and for command and control.
     /// The platform's paste supplies the clipboard as the text of its key.
     /// Supply the event time (Real) in seconds on the paint clock at input.
-    /// When `editor_state` is present, append the proposed text, anchor
-    /// and caret in that order, unchanged for an unrelated event. If the
-    /// transition has masks, append the measurements of every layout as for
+    /// If the transition has masks, append the measurements of every layout as for
     /// paint. Resolve them on the snapshot the transition reads, with the
     /// event time as the frame time.
     /// The result is a Tuple of two Structs. The first has the shape of
