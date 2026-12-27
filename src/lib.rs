@@ -1354,6 +1354,14 @@ pub enum HostStage {
         output: Slot,
         entries: Vec<(String, i32)>,
     },
+    /// Count the code points of a String, saturating at the Int range. The
+    /// ports are those of [`HostStage::LookupInt`], and this stage is
+    /// supplied alone.
+    CountUtf8 {
+        text: Slot,
+        length: ShapeRef,
+        output: Slot,
+    },
 }
 
 /// A native artifact implementing a text computation. Several logical

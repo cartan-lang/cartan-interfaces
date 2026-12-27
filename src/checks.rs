@@ -2062,6 +2062,14 @@ impl HostCode {
             }
             return self.check_utf8_scalar(unit, &[*key], &[*length], *output, Fiber::Int);
         }
+        if let [HostStage::CountUtf8 {
+            text,
+            length,
+            output,
+        }] = self.stages.as_slice()
+        {
+            return self.check_utf8_scalar(unit, &[*text], &[*length], *output, Fiber::Int);
+        }
         if !unit.selected.is_empty() {
             return Err(HostDefect::Inputs);
         }
@@ -2218,7 +2226,9 @@ impl HostCode {
                 return Err(defect);
             }
             let (text, valid) = match operation {
-                HostStage::CompareUtf8 { .. } | HostStage::LookupInt { .. } => return Err(defect),
+                HostStage::CompareUtf8 { .. }
+                | HostStage::LookupInt { .. }
+                | HostStage::CountUtf8 { .. } => return Err(defect),
                 HostStage::Measure { text, output } => {
                     let valid = unit.shape_fields.get(output.0 as usize)
                         == Some(&ShapeField::EncodedLength)
