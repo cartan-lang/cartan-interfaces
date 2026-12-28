@@ -1969,7 +1969,8 @@ pub struct ScreenWindow {
 /// there, private State and inputs, uses binary32 even in a binary64 run.
 ///
 /// Each scalar input list begins with the drawable width and height
-/// in backing pixels, both Int. Only painting and an input transition take
+/// in backing pixels, both Int. [`Screen::session`] and [`Screen::scale`]
+/// say which of two more values follow. Only painting and an input transition take
 /// masks. Paint and
 /// input times count monotonic seconds from installation of the screen.
 /// Subtract this origin before conversion to binary32. Supply only
@@ -1983,12 +1984,19 @@ pub struct Screen {
     /// seconds for every observation of a frame. Painting never fires
     /// an input transition.
     pub animated: bool,
-    /// Whether the screen binds the session. If true, one Bool follows the
+    /// Whether the screen reads the session. If true, one Bool follows the
     /// dimensions in every scalar list except that of `initial`: whether an
     /// advance request is outstanding. It is true whoever made the request
     /// and turns false however the request ends. Observe the screen again
     /// after either change.
     pub session: bool,
+    /// Whether the screen reads the scale of its drawing. If true, one Real
+    /// follows the dimensions and the optional session value in every scalar
+    /// list: the backing pixels per logical pixel, finite and positive, or 1
+    /// where nothing is presented. An input transition takes the scale of the
+    /// image the event addressed, as it does the dimensions. Observe the
+    /// screen again after the scale changes, even at unchanged dimensions.
+    pub scale: bool,
     /// The commands written in the handler, in source order, each as its text
     /// at the prompt. Empty if there are none.
     pub commands: Vec<String>,
@@ -2001,8 +2009,8 @@ pub struct Screen {
     /// the lower left. The first index increases to the right. The second
     /// increases upward and varies fastest in storage. Bytes from least
     /// to most significant are straight red, green, blue and alpha.
-    /// Private values follow the dimensions and the optional session value,
-    /// then the optional time and
+    /// Private values follow the dimensions and the optional session value
+    /// and scale, then the optional time and
     /// the measurements of each layout in order: width, height and baseline
     /// (Int), then for a label whether it has an error (Bool). A literal
     /// layout has no error. Width and height are in backing pixels.
@@ -2018,14 +2026,14 @@ pub struct Screen {
     /// Empty for a single image. Otherwise one entry per Tuple member.
     pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
-    /// Only the dimensions are supplied, never the session. The result is a Struct of Bool,
+    /// Only the dimensions and the optional scale are supplied. The result is a Struct of Bool,
     /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
     /// depth-first [`Content`] order when supplying private values.
     pub initial: Option<ScreenFields>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
-    /// dimensions, the optional session value and the private values supply the two Real components of
+    /// dimensions, the optional session value and scale and the private values supply the two Real components of
     /// the pointer position in backing pixels, x right and y up from the
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
