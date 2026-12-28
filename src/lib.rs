@@ -2011,11 +2011,13 @@ pub struct Screen {
     /// lower-left edge of the addressed image. Preserve fractional and
     /// outside positions. Then supply down, drag, move, up and cancel
     /// (Bool), digit (Int), text and key (String), command, shift, option and
-    /// control (Bool) and scroll (Real). One of these describes the event: a
-    /// pointer flag, a key with the text it types, or the scroll in backing
-    /// pixels, positive toward the start of the content. The others are
-    /// clear, empty or zero, and digit is −1 except for text of one digit.
-    /// Only a pointer event or a scroll has a position other than [0, 0].
+    /// control (Bool), scroll (Real) and zoom (Real). One of these describes
+    /// the event: a pointer flag, a key with the text it types, the scroll in
+    /// backing pixels, positive toward the start of the content, or the zoom,
+    /// the change in the natural logarithm of the scale, positive to enlarge.
+    /// The others are clear, empty or zero, and digit is −1 except for text of
+    /// one digit. Only a pointer event, a scroll or a zoom has a position
+    /// other than [0, 0].
     /// A key is `enter`, `tab`, `escape`, `space`, `backspace`, `delete`,
     /// `left`, `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`,
     /// or else its character in lower case, without the effect of command,
