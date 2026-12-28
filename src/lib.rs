@@ -527,7 +527,7 @@ pub enum RepresentationForm {
 pub struct StateId(pub u32);
 
 /// A declared input takes its given or default value at initialization.
-/// Both ordinary Params and [document Data](Program::data) use this port.
+/// It holds a Bool, Int, Real or String, or a Sum fiber.
 /// A session may bind it again between attempts at the same State step.
 /// An observation can also take private inputs, identified separately
 /// from declarations. Each binding is immutable throughout its attempt.
@@ -549,7 +549,7 @@ pub struct UpdateId(pub u32);
 
 /// A program dependency node with a value at each step.
 ///
-/// States, Params and Data are identified by name. Distinct declarations retain
+/// States and Params are identified by name. Distinct declarations retain
 /// separate identities and histories even when their definitions are
 /// identical. Derived values are identified by computation: bindings with
 /// identical computations share one node. Unnamed derived values have the
@@ -704,12 +704,6 @@ pub struct Program {
     /// Unique kind definitions used by declarations and registered expressions.
     pub kinds: Kinds,
     pub declared: Vec<Declared>,
-    /// Declared input ports owned by the document, one per Data declaration.
-    /// Each reads a live Bool or String, even when two declarations start
-    /// with the same literal. The document supplies the value on load and restart.
-    /// Data is excluded from Param assignments and checkpoint Param values.
-    /// A screen gesture can propose new values together in [`Screen::next`].
-    pub data: Vec<ParamId>,
     /// The document's live zones expression, when configured.
     pub zones: Option<RunZones>,
     /// Update blocks in source order, which does not prescribe execution
@@ -1388,7 +1382,7 @@ pub enum HostStage {
 /// The runtime uses its ordinary unit cache, value ownership and publication.
 /// Outputs satisfy distinct Derived value demands; one computation identity
 /// cannot have two result ports. Distinct demands may share unchanged result
-/// storage and shape. A String Data port binds UTF-8 bytes and their encoded
+/// storage and shape. A String Param port binds UTF-8 bytes and their encoded
 /// length together. Its default selects a literal producer. A replacement
 /// may change the length without changing the artifact.
 ///
@@ -1837,7 +1831,8 @@ pub enum ScalarKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundExpression {
     pub expression: Expression,
-    /// Bool, Int, Real or String. A String carries its current encoded length.
+    /// Bool, Int, Real, String, a Sum fiber, or an Optional of one of these.
+    /// A String carries its current encoded length, an Optional its presence.
     pub scalars: Vec<ParamId>,
     /// Independent rank-two Int Arrays with bounded axes.
     pub masks: Vec<ParamId>,
@@ -1911,11 +1906,12 @@ pub enum ScreenLayer {
     },
 }
 
-/// A fixed product of Bool, Int, Real and String leaves. Read all roots
-/// together with the same private inputs. Reconstruct the product in
-/// depth-first [`Content`] order. If there are numerical or Bool leaves,
-/// the first root is their Tuple. Each String leaf has one further root
-/// in encounter order. An empty product needs no roots.
+/// A fixed product whose leaves are Bool, Int, Real, String, a Sum fiber or
+/// an Optional of one of these. Read all roots together with the same
+/// private inputs. Reconstruct the product in depth-first [`Content`]
+/// order. If there are numerical or Bool leaves, the first root is their
+/// Tuple. Each other leaf has one further root in encounter order. An
+/// empty product needs no roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenFields {
     pub kind: KindRef,
@@ -2026,9 +2022,9 @@ pub struct Screen {
     /// Empty for a single image. Otherwise one entry per Tuple member.
     pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
-    /// Only the dimensions and the optional scale are supplied. The result is a Struct of Bool,
-    /// Int, Real and String leaves in fixed Structs and Tuples. Read leaves in
-    /// depth-first [`Content`] order when supplying private values.
+    /// Only the dimensions and the optional scale are supplied. The result is a Struct with
+    /// the leaves of [`ScreenFields`] in fixed Structs and Tuples. Supply one
+    /// private value for each leaf in depth-first [`Content`] order.
     pub initial: Option<ScreenFields>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
@@ -2056,11 +2052,12 @@ pub struct Screen {
     /// paint. Resolve them on the snapshot the transition reads, with the
     /// event time as the frame time.
     /// The result is a Tuple of three Structs. The first has the shape of
-    /// the private State. The second names root Data declarations and
-    /// gives their proposed Bool or String values. The third has one Bool for
+    /// the private State. The second names the root Params the handler sets
+    /// and gives each a value of its declared kind, which is the present
+    /// value on a path that does not set it. The third has one Bool for
     /// each of `commands`, in order: whether this invocation issues it. Any
     /// Struct may be empty. All read the same snapshot. The host accepts the
-    /// first two together, after any changed Data have been published to the
+    /// first two together, after any changed Params have been published to the
     /// originating document. It then issues the chosen commands once, in
     /// order, and none if it refuses the transition.
     /// Evaluation itself never edits source, advances science or issues a
