@@ -1831,8 +1831,9 @@ pub enum ScalarKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundExpression {
     pub expression: Expression,
-    /// Bool, Int, Real, String, a Sum fiber, or an Optional of one of these.
-    /// A String carries its current encoded length, an Optional its presence.
+    /// Fibers, Optionals of a fiber, and Strings. A String carries its
+    /// current encoded length, an Optional its presence. A fiber's layout
+    /// gives each scalar a plane of its own, in representation order.
     pub scalars: Vec<ParamId>,
     /// Independent rank-two Int Arrays with bounded axes.
     pub masks: Vec<ParamId>,
@@ -1906,12 +1907,11 @@ pub enum ScreenLayer {
     },
 }
 
-/// A fixed product whose leaves are Bool, Int, Real, String, a Sum fiber or
-/// an Optional of one of these. Read all roots together with the same
-/// private inputs. Reconstruct the product in depth-first [`Content`]
-/// order. If there are numerical or Bool leaves, the first root is their
-/// Tuple. Each other leaf has one further root in encounter order. An
-/// empty product needs no roots.
+/// A fixed product of fibers, Optionals of a fiber, and Strings. Read all
+/// roots together with the same private inputs. Reconstruct the product in
+/// depth-first [`Content`] order. If any leaf is not a String, the first
+/// root is the Tuple of those leaves. Each String has one further root in
+/// encounter order. An empty product needs no roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenFields {
     pub kind: KindRef,
@@ -2074,7 +2074,24 @@ pub enum RasterTarget {
     Metal,
 }
 
-/// A display program for a single revision. Its input nodes are scalar
+/// One scalar of a display program's input. Number the scalars of a value
+/// by first the presence of an Optional, then each scalar of its fiber in
+/// [representation](RepresentationForm) order, the tag of a Sum among them.
+/// A scalar of an absent payload or an inactive variant is zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderWord {
+    pub node: Node,
+    pub scalar: u32,
+}
+
+/// The first scalar, which is the whole of a scalar value.
+impl From<Node> for ShaderWord {
+    fn from(node: Node) -> Self {
+        Self { node, scalar: 0 }
+    }
+}
+
+/// A display program for a single revision. Its inputs are scalars of
 /// value demands at one settled step. For a screen program,
 /// a Param in [the paint inputs](Screen::paint) takes its value from
 /// that same frame. A Real demand names the value after rounding at
@@ -2083,7 +2100,7 @@ pub enum RasterTarget {
 /// cannot supply a demand or become part of a run.
 #[derive(Clone, Debug)]
 pub struct RasterShader {
-    pub inputs: Vec<Node>,
+    pub inputs: Vec<ShaderWord>,
     /// Source in the language and calling convention of the request.
     pub source: String,
 }
