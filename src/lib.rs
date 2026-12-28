@@ -3228,7 +3228,10 @@ pub mod execution {
     /// Every port belongs to the unit's private scope. Its progress State
     /// must be distinct from every program State. Other inputs are bound
     /// from the entry snapshot. A derived input has its ordinary canonical
-    /// identity and must be needed before the selector chooses an arm.
+    /// identity and is needed by the selector or by the committing arm. The
+    /// executor computes it before the selector chooses. If it cannot, for
+    /// want of storage or of a domain within Int, it settles the transitions
+    /// before that one and continues arm by arm.
     /// Its results are unconditional `Next` demands
     /// for the update's writes and progress, preserving each input State's
     /// kind, layout and shape. The unit needs no host selection or measured
