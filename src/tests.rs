@@ -2374,6 +2374,109 @@ mod host {
     }
 
     #[test]
+    fn classification_measures_the_domain_of_its_ints_first() {
+        let (text, output) = (Slot(0), Slot(1));
+        let (length, domain) = (ShapeRef(0), ShapeRef(1));
+        let at = |shape| ShapeEntry::Runtime(ShapeRef(shape));
+        let mut unit = Unit {
+            shape_fields: vec![ShapeField::EncodedLength, ShapeField::Domain { rank: 1 }],
+            ..Default::default()
+        };
+        let string = unit.kinds.define(Kind::String);
+        let element = unit.kinds.fiber(Fiber::Int);
+        let axes = vec![AxisKind::Closed];
+        let ints = unit.kinds.define(Kind::Array { element, axes });
+        let utf8 = unit.layouts.define(Layout::Utf8);
+        let word = unit.layouts.define(Layout::Scalar(Scalar::I32));
+        let words = unit.layouts.define(Layout::Array(word));
+        unit.inputs.push(InputPort {
+            node: Node::Derived(DerivedId(0)),
+            kind: string,
+            layout: utf8,
+            shape: vec![at(0)],
+            planes: vec![text],
+            assumes: vec![],
+        });
+        unit.outputs.push(OutputPort {
+            demand: Demand::Value(Node::Derived(DerivedId(1))),
+            kind: ints,
+            layout: words,
+            shape: vec![at(1)],
+            planes: vec![output],
+        });
+        unit.storage = vec![
+            Storage::Input(Need {
+                memory: Memory::Host,
+                element_bytes: 1,
+                align: 1,
+                capacity: Capacity(vec![at(0)]),
+            }),
+            Storage::Output(Need {
+                memory: Memory::Linear,
+                element_bytes: 4,
+                align: 4,
+                capacity: Capacity(vec![at(1)]),
+            }),
+        ];
+        unit.stages = vec![
+            Stage {
+                reads: vec![text],
+                uses: vec![length],
+                determines: vec![domain],
+                ..Default::default()
+            },
+            Stage {
+                reads: vec![text],
+                uses: vec![length, domain],
+                writes: vec![output],
+                ..Default::default()
+            },
+        ];
+        let code = HostCode {
+            text: vec![],
+            stages: vec![
+                HostStage::MeasurePoints {
+                    text,
+                    length,
+                    output: domain,
+                },
+                HostStage::ClassifyUtf8 {
+                    text,
+                    length,
+                    domain,
+                    output,
+                },
+            ],
+        };
+        let checked = unit.clone().check().unwrap();
+        assert_eq!(code.check(&checked), Ok(()));
+
+        let mut confused = code.clone();
+        let HostStage::ClassifyUtf8 { domain, .. } = &mut confused.stages[1] else {
+            unreachable!()
+        };
+        *domain = length;
+        let defect = HostDefect::Stage { index: 1 };
+        assert_eq!(confused.check(&checked), Err(defect));
+
+        let mut bools = unit.clone();
+        let element = bools.kinds.fiber(Fiber::Bool);
+        let axes = vec![AxisKind::Closed];
+        bools.outputs[0].kind = bools.kinds.define(Kind::Array { element, axes });
+        let mut hosted = unit;
+        let Storage::Output(need) = &mut hosted.storage[1] else {
+            unreachable!()
+        };
+        need.memory = Memory::Host;
+        for (unit, defect) in [
+            (bools, HostDefect::Output { index: 0 }),
+            (hosted, HostDefect::Storage { slot: output }),
+        ] {
+            assert_eq!(code.check(&unit.check().unwrap()), Err(defect));
+        }
+    }
+
+    #[test]
     fn lookup_requires_a_unique_ordered_table_and_an_int_output() {
         let mut unit = Unit::default();
         let string = unit.kinds.define(Kind::String);

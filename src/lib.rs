@@ -1362,6 +1362,25 @@ pub enum HostStage {
         length: ShapeRef,
         output: Slot,
     },
+    /// Measure the code points of a String and produce the domain from zero
+    /// up to but excluding their number. [`HostStage::ClassifyUtf8`] of the
+    /// same String follows, and the two are supplied together.
+    MeasurePoints {
+        text: Slot,
+        length: ShapeRef,
+        output: ShapeRef,
+    },
+    /// Write one Int for each code point of a String, the kind of Cartan
+    /// text it belongs to: zero for none, otherwise one more than the
+    /// position of its class in the highlighter of `cartan-syntax`. The
+    /// output is an Array in numerical memory over the measured `domain`.
+    /// An executor may keep the last text and its kinds as long as the unit.
+    ClassifyUtf8 {
+        text: Slot,
+        length: ShapeRef,
+        domain: ShapeRef,
+        output: Slot,
+    },
 }
 
 /// A native artifact implementing a text computation. Several logical

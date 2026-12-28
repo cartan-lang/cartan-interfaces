@@ -2070,6 +2070,11 @@ impl HostCode {
         {
             return self.check_utf8_scalar(unit, &[*text], &[*length], *output, Fiber::Int);
         }
+        if let [HostStage::MeasurePoints { .. }, HostStage::ClassifyUtf8 { .. }] =
+            self.stages.as_slice()
+        {
+            return self.check_classify(unit);
+        }
         if !unit.selected.is_empty() {
             return Err(HostDefect::Inputs);
         }
@@ -2228,7 +2233,9 @@ impl HostCode {
             let (text, valid) = match operation {
                 HostStage::CompareUtf8 { .. }
                 | HostStage::LookupInt { .. }
-                | HostStage::CountUtf8 { .. } => return Err(defect),
+                | HostStage::CountUtf8 { .. }
+                | HostStage::MeasurePoints { .. }
+                | HostStage::ClassifyUtf8 { .. } => return Err(defect),
                 HostStage::Measure { text, output } => {
                     let valid = unit.shape_fields.get(output.0 as usize)
                         == Some(&ShapeField::EncodedLength)
@@ -2284,6 +2291,93 @@ impl HostCode {
             }
         }
         Ok(())
+    }
+
+    /// A unit of one String input and one Int Array, over a domain that the
+    /// first stage determines.
+    fn check_classify(&self, unit: &Unit) -> Result<(), HostDefect> {
+        let [HostStage::MeasurePoints {
+            text,
+            length,
+            output: measured,
+        }, HostStage::ClassifyUtf8 {
+            text: classified,
+            length: classified_length,
+            domain,
+            output,
+        }] = self.stages.as_slice()
+        else {
+            return Err(HostDefect::StageCount);
+        };
+        let [measure, classify] = unit.stages.as_slice() else {
+            return Err(HostDefect::StageCount);
+        };
+        let [input] = unit.inputs.as_slice() else {
+            return Err(HostDefect::Inputs);
+        };
+        if !self.text.is_empty()
+            || !unit.selected.is_empty()
+            || unit.storage.len() != 2
+            || input.planes != [*text]
+            || unit.string_input(input) != Some(*length)
+        {
+            return Err(HostDefect::Inputs);
+        }
+        if measure.reads != [*text]
+            || measure.uses != [*length]
+            || !measure.writes.is_empty()
+            || measure.determines != [*measured]
+            || measure.extent.is_some()
+            || unit.shape_fields.get(measured.0 as usize) != Some(&ShapeField::Domain { rank: 1 })
+        {
+            return Err(HostDefect::Stage { index: 0 });
+        }
+        if classified != text
+            || [classified_length, domain] != [length, measured]
+            || classify.reads != [*text]
+            || classify.uses != [*length, *domain]
+            || classify.writes != [*output]
+            || !classify.determines.is_empty()
+            || classify.extent.is_some()
+        {
+            return Err(HostDefect::Stage { index: 1 });
+        }
+        let shape = [ShapeEntry::Runtime(*domain)];
+        let [port] = unit.outputs.as_slice() else {
+            return Err(HostDefect::Output { index: 0 });
+        };
+        let kind = match unit.kinds.get(port.kind) {
+            Some(Kind::Array { element, axes }) => {
+                axes[..] == [AxisKind::Closed]
+                    && unit.kinds.get_fiber(*element) == Some(&Fiber::Int)
+            }
+            _ => false,
+        };
+        let layout = match unit.layouts.get(port.layout) {
+            Some(Layout::Array(element)) => {
+                unit.layouts.get(*element) == Some(&Layout::Scalar(Scalar::I32))
+            }
+            _ => false,
+        };
+        if !kind
+            || !layout
+            || !matches!(port.demand, Demand::Value(Node::Derived(_)))
+            || port.planes != [*output]
+            || port.shape != shape
+        {
+            return Err(HostDefect::Output { index: 0 });
+        }
+        match unit.storage.get(output.0 as usize) {
+            Some(Storage::Output(need))
+                if matches!(need.memory, Memory::Linear | Memory::Device(0))
+                    && need.element_bytes == 4
+                    && need.align == 4
+                    && need.capacity.0 == shape =>
+            {
+                Ok(())
+            }
+            _ => Err(HostDefect::Storage { slot: *output }),
+        }
     }
 
     fn check_utf8_scalar(
