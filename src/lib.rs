@@ -1306,6 +1306,16 @@ pub enum TextOp {
         length: ShapeRef,
         bounds: [TextBound; 2],
     },
+    /// A String with each occurrence of a key replaced by the text paired
+    /// with that key. One pass runs from the left and never reads a
+    /// replacement. Where several keys fit, take the longest, and of equal
+    /// keys the last. An empty key fits nowhere. `text` and the keys each
+    /// name a [`TextOp::Literal`] or a [`TextOp::Input`]. A replacement may
+    /// be any earlier operation.
+    Replace {
+        text: TextRef,
+        entries: Vec<(TextRef, TextRef)>,
+    },
 }
 
 /// One end of a String slice, counted in code points.
@@ -1391,7 +1401,7 @@ pub enum HostStage {
 /// no fill or result publication follows it.
 /// Counting and writing use the same formatting semantics, with checked sizes
 /// and bounded output. Temporary text cannot bypass Runtime storage accounting.
-/// Comparison, joining and slicing read bound String inputs. Formatting and
+/// Comparison, joining, slicing and replacing read bound String inputs. Formatting and
 /// slice bounds can read bound scalar inputs. Both text stages of a unit that
 /// reads a String use its encoded length.
 #[derive(Clone, Debug, Default)]

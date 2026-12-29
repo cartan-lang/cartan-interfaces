@@ -2111,11 +2111,15 @@ impl HostCode {
         let mut referenced = BTreeSet::new();
         for (index, operation) in self.text.iter().enumerate() {
             let at = TextRef(index as u32);
+            if let Some(names) = operation.parts().find(|names| names.0 >= at.0) {
+                return Err(HostDefect::TextReference { at, names });
+            }
             match operation {
-                TextOp::Literal(_) => {}
-                TextOp::Concat(parts) => {
-                    for names in parts {
-                        if names.0 as usize >= index {
+                TextOp::Literal(_) | TextOp::Concat(_) => {}
+                TextOp::Replace { text, entries } => {
+                    for names in entries.iter().map(|(key, _)| key).chain([text]) {
+                        let whole = self.text.get(names.0 as usize);
+                        if !matches!(whole, Some(TextOp::Literal(_) | TextOp::Input { .. })) {
                             return Err(HostDefect::TextReference { at, names: *names });
                         }
                     }
@@ -2164,8 +2168,9 @@ impl HostCode {
                 if !seen.insert(reference.0) {
                     continue;
                 }
-                match self.text.get(reference.0 as usize) {
-                    Some(TextOp::Concat(parts)) => pending.extend(parts),
+                let operation = self.text.get(reference.0 as usize);
+                pending.extend(operation.into_iter().flat_map(TextOp::parts));
+                match operation {
                     Some(TextOp::FormatInput { slot, .. }) => {
                         needed.insert(slot.0);
                     }
@@ -2445,6 +2450,17 @@ impl HostCode {
 }
 
 impl TextOp {
+    /// The operations this one reads.
+    fn parts(&self) -> impl Iterator<Item = TextRef> + '_ {
+        let (parts, entries, text) = match self {
+            Self::Concat(parts) => (parts.as_slice(), [].as_slice(), None),
+            Self::Replace { text, entries } => ([].as_slice(), entries.as_slice(), Some(*text)),
+            _ => ([].as_slice(), [].as_slice(), None),
+        };
+        let entries = entries.iter().flat_map(|&(key, value)| [key, value]);
+        parts.iter().copied().chain(entries).chain(text)
+    }
+
     /// The input slots that bound a slice.
     fn bounds(&self) -> impl Iterator<Item = Slot> {
         let bounds = match self {

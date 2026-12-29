@@ -2623,6 +2623,25 @@ mod host {
                 names: TextRef(1)
             })
         );
+        // A key is a whole text, and a replacement may be any text.
+        let mut replacing = code.clone();
+        let entries = |key| vec![(TextRef(key), TextRef(1))];
+        replacing.text[2] = TextOp::Replace {
+            text: TextRef(0),
+            entries: entries(0),
+        };
+        assert_eq!(replacing.check(&checked), Ok(()));
+        replacing.text[2] = TextOp::Replace {
+            text: TextRef(0),
+            entries: entries(1),
+        };
+        assert_eq!(
+            replacing.check(&checked),
+            Err(HostDefect::TextReference {
+                at: TextRef(2),
+                names: TextRef(1)
+            })
+        );
         let mut precision = code.clone();
         precision.text[1] = TextOp::Format {
             value: TextScalar::Int(1),
