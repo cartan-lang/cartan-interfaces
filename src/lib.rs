@@ -1919,11 +1919,16 @@ pub enum ScreenLayer {
     },
 }
 
-/// A fixed product of fibers, Optionals of a fiber, and Strings. Read all
-/// roots together with the same private inputs. Reconstruct the product in
-/// depth-first [`Content`] order. If any leaf is not a String, the first
-/// root is the Tuple of those leaves. Each String has one further root in
-/// encounter order. An empty product needs no roots.
+/// A value held as its leaves, read or supplied depth first. A fiber, an
+/// Optional of a fiber and a String are each one leaf. A Struct or Tuple has
+/// the leaves of its members in order. A [`Kind::Sum`] has the position of
+/// its active variant (Int), then the leaves of every payload in declared
+/// order, with the Default of its kind in each inactive payload.
+///
+/// Read all roots together with the same private inputs. If any leaf is not
+/// a String, the first root is the Tuple of those leaves. Each String has
+/// one further root in encounter order. A value without leaves needs no
+/// roots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenFields {
     pub kind: KindRef,
@@ -1932,6 +1937,17 @@ pub struct ScreenFields {
     /// transition that reads a layout. Empty otherwise.
     pub masks: Vec<ParamId>,
     pub roots: Vec<Expression>,
+}
+
+/// The transition that one input event makes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScreenHandler {
+    /// The kind of the event, a [`Kind::Sum`] with one variant for each
+    /// thing that can happen. A host builds the event by the names of its
+    /// variants and members. An input that has no value of this kind is
+    /// never delivered.
+    pub event: KindRef,
+    pub next: ScreenFields,
 }
 
 /// One periodic transition of the screen's private State. Both expressions
@@ -2035,31 +2051,17 @@ pub struct Screen {
     pub layers: Vec<ScreenLayer>,
     /// The private State fields by name, absent for a stateless screen.
     /// Only the dimensions and the optional scale are supplied. The result is a Struct with
-    /// the leaves of [`ScreenFields`] in fixed Structs and Tuples. Supply one
-    /// private value for each leaf in depth-first [`Content`] order.
+    /// the leaves of [`ScreenFields`]. Supply one private value for each leaf
+    /// in that order.
     pub initial: Option<ScreenFields>,
     /// Absent when the screen has no periodic update.
     pub step: Option<ScreenStep>,
     /// One input transition, absent if the screen has no handler. After the
-    /// dimensions, the optional session value and scale and the private values supply the two Real components of
-    /// the pointer position in backing pixels, x right and y up from the
-    /// lower-left edge of the addressed image. Preserve fractional and
-    /// outside positions. Then supply down, drag, move, up and cancel
-    /// (Bool), digit (Int), text and key (String), command, shift, option and
-    /// control (Bool), scroll (Real) and zoom (Real). One of these describes
-    /// the event: a pointer flag, a key with the text it types, the scroll in
-    /// backing pixels, positive toward the start of the content, or the zoom,
-    /// the change in the natural logarithm of the scale, positive to enlarge.
-    /// The others are clear, empty or zero, and digit is −1 except for text of
-    /// one digit. Only a pointer event, a scroll or a zoom has a position
-    /// other than [0, 0].
-    /// A key is `enter`, `tab`, `escape`, `space`, `backspace`, `delete`,
-    /// `left`, `right`, `up`, `down`, `home`, `end`, `page_up` or `page_down`,
-    /// or else its character in lower case, without the effect of command,
-    /// option or control. The text is what the key types with its modifiers,
-    /// empty for a named key other than `space` and for command and control.
-    /// The platform's paste supplies the clipboard as the text of its key.
-    /// Supply the event time (Real) in seconds on the paint clock at input.
+    /// dimensions, the optional session value and scale and the private
+    /// values, supply the leaves of the event in the order of
+    /// [`ScreenFields`], each String as a String input. Dimensions, scale and
+    /// any position in the event are those of the image it addressed. Then
+    /// supply the event time (Real) in seconds on the paint clock at input.
     /// If the transition has masks, append the measurements of every layout as for
     /// paint. Resolve them on the snapshot the transition reads, with the
     /// event time as the frame time.
@@ -2074,7 +2076,7 @@ pub struct Screen {
     /// order, and none if it refuses the transition.
     /// Evaluation itself never edits source, advances science or issues a
     /// command.
-    pub next: Option<ScreenFields>,
+    pub handler: Option<ScreenHandler>,
 }
 
 /// Where the host will present a packed pixel Array or a mesh.
