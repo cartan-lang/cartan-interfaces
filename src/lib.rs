@@ -1981,6 +1981,11 @@ pub struct ScreenWindow {
     /// inputs as a layout message. The host need only update the displayed
     /// title when the String changes. Omit to use the host title.
     pub title: Option<BoundExpression>,
+    /// The String that Copy and Cut take. Observe it only when the user
+    /// asks for either in this window, on the snapshot that an event then
+    /// would find, with the scalar inputs of a title but no frame time. An
+    /// empty String takes nothing.
+    pub copy: Option<BoundExpression>,
 }
 
 /// The optional anonymous screen of a document. Its observations share the
