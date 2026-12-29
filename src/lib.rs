@@ -1275,7 +1275,8 @@ pub struct TextFormat {
 }
 
 /// A pure native text operation. Operands refer only to earlier operations.
-/// A runtime measures concatenations with checked sums over the shared graph;
+/// A runtime measures concatenations and replacements with checked sums over
+/// the shared graph;
 /// filling may visit a reference repeatedly without materializing intermediates.
 /// Empty subtrees require no repeated traversal. No operation allocates output,
 /// fetches dependencies or evaluates numerical arithmetic from a source program.
@@ -1401,8 +1402,8 @@ pub enum HostStage {
 /// no fill or result publication follows it.
 /// Counting and writing use the same formatting semantics, with checked sizes
 /// and bounded output. Temporary text cannot bypass Runtime storage accounting.
-/// Comparison, joining, slicing and replacing read bound String inputs. Formatting and
-/// slice bounds can read bound scalar inputs. Both text stages of a unit that
+/// Comparison, joining, slicing and replacing read bound String inputs.
+/// Formatting and slice bounds can read bound scalar inputs. Both text stages of a unit that
 /// reads a String use its encoded length.
 #[derive(Clone, Debug, Default)]
 pub struct HostCode {
