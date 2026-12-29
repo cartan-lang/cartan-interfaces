@@ -527,7 +527,8 @@ pub enum RepresentationForm {
 pub struct StateId(pub u32);
 
 /// A declared input takes its given or default value at initialization.
-/// It holds a Bool, Int, Real or String, or a Sum fiber.
+/// It holds a Bool, Int, Real or String, a Sum fiber, or a [`Kind::Sum`]
+/// whose payloads are each a Bool, Int or Real.
 /// A session may bind it again between attempts at the same State step.
 /// An observation can also take private inputs, identified separately
 /// from declarations. Each binding is immutable throughout its attempt.
