@@ -1162,6 +1162,7 @@ pub enum Target {
     Wasm,
     Metal,
     Cuda,
+    WebGpu,
 }
 
 /// One axis of a launch window, expressed in sites relative to the full
@@ -1603,6 +1604,42 @@ pub enum Code {
     ///
     /// Gap: bindings for regions outside the single arena.
     Cuda(String),
+    /// WebGPU Shading Language source, one module for the unit. Each stage
+    /// is a compute entry point under its entry name.
+    ///
+    /// In group 0, binding 0 is `Memory::Device(0)` as `array<u32>`, and
+    /// binding 1 is the stage's [`Frame`] as `array<vec2u>`, the low half of
+    /// each word first, followed by one zero word. Both are read-write
+    /// storage. All unit slots use `Memory::Device(0)`. Each region word is
+    /// a byte offset in that memory, a multiple of four and below 2^32, which
+    /// the memory's size does not exceed. The frame is
+    /// private to its launch until the launch completes, and a stage that
+    /// determines shape values writes them there, as on Metal. A stage
+    /// leaves the zero word as it is.
+    ///
+    /// [`Window::launch_dimensions`] gives the logical grid. An invocation's
+    /// global position is relative to the window, and one outside it does
+    /// nothing. The workgroup size is the overridable constants `cartan_x`,
+    /// `cartan_y` and `cartan_z`, which the runtime chooses. It is one along
+    /// every dimension beyond the grid's rank, so that each site has one
+    /// invocation. A stage with no extent is dispatched with one invocation.
+    ///
+    /// Scalars are 32 bits wide. WGSL lets a device regroup, fuse and cancel
+    /// Real arithmetic, round it to either neighbour, and assume that no
+    /// infinity or NaN occurs. The source carries a Real as its bits and
+    /// separates the operations with the zero word, a value the device
+    /// cannot foresee. With integers it decides quotients, square roots,
+    /// conversions from Int, comparisons, choices, signs and the exact
+    /// results of the native functions. A subnormal operand or result of
+    /// arithmetic may become zero, and so may a product that would round to
+    /// the least normal number.
+    ///
+    /// The source cannot decide how the device rounds one sum, difference
+    /// or product, nor what it makes of an overflow, an infinity, a NaN or
+    /// the sign of a zero there. A backend samples these before it runs a
+    /// unit on a device, and refuses a device that departs from binary32.
+    /// The sample proves nothing of a stage it does not contain.
+    Wgsl(String),
 }
 
 /// A port index within a unit's inputs, computed outputs or selections.
@@ -2769,6 +2806,10 @@ pub mod backend {
     /// the caller's misuse and has no answer to use: a unit that names a
     /// memory the backend does not provide is
     /// [`Stop::Unplaced`](crate::Stop::Unplaced) before admission.
+    ///
+    /// A call returns once its answer is settled. A browser backend may
+    /// suspend the caller's stack meanwhile, so nothing else may enter the
+    /// caller until the call returns.
     ///
     /// Submitting, waiting and finishing may each hand work to the device,
     /// and each takes `events`, a synchronous sink that the backend calls
