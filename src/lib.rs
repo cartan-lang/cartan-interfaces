@@ -2117,9 +2117,32 @@ impl From<Node> for ShaderWord {
 /// the [screen boundary](Screen). Supply the bits of all inputs in order as
 /// 32-bit words (Int, binary32 Real, or Bool as zero or one). A drawing
 /// cannot supply a demand or become part of a run.
+///
+/// After the inputs, one header describes each of `arrays` in order: the
+/// origin and extent of each axis in its declared order, then for each
+/// plane of the layout the index of its first word. The planes follow in
+/// dense order, one word for each scalar: the bits of an Int, those of a
+/// binary32 Real, unchanged also for negative zero, infinities and NaN, or
+/// zero or one for a Bool. A program reads its Arrays under the ordinary
+/// rule: an index outside a nonperiodic axis, or any index on an empty
+/// Array, gives the Default. It reads no word outside its headers and
+/// planes.
 #[derive(Clone, Debug)]
 pub struct RasterShader {
+    /// For a WGSL image, also numbers derived from the paint's own inputs
+    /// that all pixels share. The host observes them with those inputs, at
+    /// the same step.
     pub inputs: Vec<ShaderWord>,
+    /// Dense Arrays observed with the paint's own inputs and masks at the
+    /// same step. The elements of each are 32-bit scalars or groups of them,
+    /// none of them Optional. The host owns the words and supplies them all
+    /// for each frame. It checks that every origin and extent fits an Int
+    /// and that there are fewer than 2^31 words, and before it allocates a
+    /// buffer, that the device can bind them. If either fails, it uses
+    /// ordinary observation for that frame, and the next frame may use the
+    /// program again. Always empty for Metal and for a
+    /// [fragment](Supplier::fragment).
+    pub arrays: Vec<Node>,
     /// Source in the language and calling convention of the request.
     pub source: String,
 }
